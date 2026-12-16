@@ -406,8 +406,11 @@
     font-size: 18px; line-height: 1; cursor: pointer; padding: 4px 6px;
   }
   .fi-del:hover { color: #ff7b72; }
-  /* 图标预览弹窗 */
-  .preview-wrap { width: min(860px, 94vw); max-width: 100%; max-height: 90vh; overflow: hidden; }
+  /* 图标预览弹窗：默认 960 × 540，标题栏压缩到刚好放得下内容 */
+  .preview-wrap { width: min(960px, 94vw); height: min(540px, 90vh); max-width: 100%; max-height: 90vh; overflow: hidden; }
+  #preview-mask .modal-head { padding: 6px 14px; min-height: 0; }
+  #preview-mask .modal-head h3 { font-size: 14px; }
+  #preview-mask .modal-head .modal-close { font-size: 18px; padding: 0 4px; line-height: 1.2; }
   /* 预览窗口上方居中的文件名（含扩展名）：独立成一条固定的信息条，
      不属于下方缩放区域，图标放大、滚动时都不会盖住它 */
   .preview-file {
@@ -420,8 +423,8 @@
   }
   .preview-file.empty { display: none; }
   .preview-body {
-    flex: 1 1 auto; min-height: 120px;
-    padding: 14px; overflow: auto; display: flex;
+    flex: 1 1 auto; min-height: 0;
+    padding: 10px; overflow: auto; display: flex;
     background: var(--bg);
   }
   /* 图片不参与 flex 收缩（放大才真正变大），用 auto 边距居中；
@@ -429,9 +432,9 @@
   .preview-body img { flex: none; max-width: none; display: block; margin: auto; }
   .preview-tools { display: flex; align-items: center; gap: 6px; }
   .preview-zoom {
-    width: 30px; height: 30px; border-radius: 8px;
+    width: 26px; height: 26px; border-radius: 7px;
     background: var(--surface); color: var(--text);
-    border: 1px solid var(--border); cursor: pointer; font-size: 16px; line-height: 1;
+    border: 1px solid var(--border); cursor: pointer; font-size: 15px; line-height: 1;
   }
   .preview-zoom:hover { border-color: var(--accent); color: var(--accent); }
   .preview-zoom:disabled { opacity: .4; cursor: not-allowed; }
@@ -832,7 +835,7 @@
     </div>
     <div class="upload-manage about-box">
       <h4 data-i18n="关于">关于</h4>
-      <p class="um-tip about-version"><span data-i18n="当前版本：">当前版本：</span><b>7.9.0</b></p>
+      <p class="um-tip about-version"><span data-i18n="当前版本：">当前版本：</span><b>8.0.0</b></p>
     </div>
   </div>
 
@@ -924,7 +927,7 @@
       <div class="preview-body" id="preview-body">
         <img id="preview-img" alt="图标预览">
       </div>
-      <div class="preview-note" id="preview-note" data-i18n="滚轮或按钮可缩放；默认 100% 原始尺寸">滚轮或按钮可缩放；默认 100% 原始尺寸</div>
+      <div class="preview-note" id="preview-note" data-i18n="滚轮或按钮可缩放；默认适应窗口，小图标保持原始尺寸">滚轮或按钮可缩放；默认适应窗口，小图标保持原始尺寸</div>
     </div>
   </div>
 
@@ -1186,7 +1189,7 @@
   "缩小": "Zoom out",
   "放大": "Zoom in",
   "适应窗口": "Fit window",
-  "滚轮或按钮可缩放；默认 100% 原始尺寸": "Use the wheel or buttons to zoom; default 100% original size",
+  "滚轮或按钮可缩放；默认适应窗口，小图标保持原始尺寸": "Wheel or buttons to zoom; opens fit to window, small icons stay at original size",
   "分辨率：": "Resolution: ",
   "该图片格式当前浏览器无法预览（如 .icns），可下载后本地查看": "This format cannot be previewed in the browser (e.g. .icns); download and view it locally",
   "用户名": "Username",
@@ -2043,7 +2046,7 @@
     });
   }
 
-  /* ---------- 图标预览：放大镜按钮 → 弹出预览窗口（默认原始尺寸，可缩放） ---------- */
+  /* ---------- 图标预览：放大镜按钮 → 弹出预览窗口（默认适应窗口，可缩放） ---------- */
   var previewMask = document.getElementById("preview-mask");
   var previewImg = document.getElementById("preview-img");
   var previewFile = document.getElementById("preview-file");
@@ -2052,6 +2055,46 @@
   var previewNote = document.getElementById("preview-note");
   var previewScale = 1;
   var previewFitBase = 1;
+  var previewDefaultScale = 1;
+  var PREVIEW_W = 960, PREVIEW_H = 540;
+  var previewWrapEl = document.querySelector("#preview-mask .preview-wrap");
+  /* 默认窗口尺寸：960 × 540，屏幕上放不下时等比收缩 */
+  function previewBaseBox() {
+    var vw = window.innerWidth || 1280;
+    var vh = window.innerHeight || 800;
+    var w = Math.min(PREVIEW_W, vw - 40);
+    var h = w * PREVIEW_H / PREVIEW_W;
+    if (h > vh * 0.9) { h = vh * 0.9; w = h * PREVIEW_W / PREVIEW_H; }
+    return { w: Math.round(w), h: Math.round(h) };
+  }
+  /* 窗口跟随缩放：k = 相对默认窗口的倍数，按默认窗口比例等比缩放，最大不超过可视区域 */
+  function setPreviewWindow(k) {
+    if (!previewWrapEl) return;
+    var box = previewBaseBox();
+    var vw = window.innerWidth || 1280;
+    var vh = window.innerHeight || 800;
+    var kmax = Math.max(1, Math.min((vw - 40) / box.w, (vh * 0.9) / box.h));
+    var kk = Math.min(Math.max(k || 1, 0.3), kmax);
+    previewWrapEl.style.width = Math.round(box.w * kk) + "px";
+    previewWrapEl.style.height = Math.round(box.h * kk) + "px";
+  }
+  /* 预览区可用宽高（扣掉 padding），用于「适应窗口」比例 */
+  function previewAvail() {
+    var body = document.getElementById("preview-body");
+    if (!body) return { w: 400, h: 300 };
+    var cs = getComputedStyle(body);
+    var w = body.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0);
+    var h = body.clientHeight - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0);
+    return { w: Math.max(w, 60), h: Math.max(h, 60) };
+  }
+  /* 等比完整放进预览区：宽、高两个方向取较小比例 */
+  function previewFitScale() {
+    var nw = previewImg.naturalWidth || 0;
+    var nh = previewImg.naturalHeight || 0;
+    if (!nw || !nh) return 1;
+    var av = previewAvail();
+    return Math.min(av.w / nw, av.h / nh);
+  }
   function openPreview(ic) {
     var src = iconSrc(ic);
     var fname = ic.file || ic.name || "";
@@ -2063,12 +2106,8 @@
     previewScale = 1;
     previewScaleEl.textContent = "100%";
     if (previewDim) previewDim.textContent = "";
-    previewNote.textContent = _t("滚轮或按钮可缩放；默认 100% 原始尺寸");
+    previewNote.textContent = _t("滚轮或按钮可缩放；默认适应窗口，小图标保持原始尺寸");
     previewImg.onload = function () {
-      /* 记录「适应窗口」基准比例 = 容器可容纳的最大宽度 / 图片原始宽度 */
-      var body = document.getElementById("preview-body");
-      var avail = Math.max(body.clientWidth - 4, 80);
-      previewFitBase = Math.min(1, avail / (previewImg.naturalWidth || avail));
       /* 显示图标原始分辨率（自然宽 × 自然高） */
       if (previewDim) {
         var nw = previewImg.naturalWidth || 0;
@@ -2076,9 +2115,15 @@
         previewDim.textContent = (nw && nh) ? (_t("分辨率：") + nw + " × " + nh) : "";
         previewDim.title = (nw && nh) ? _t("分辨率：") + nw + " × " + nh + " px" : "";
       }
-      applyPreviewScale();
+      /* 先按默认窗口尺寸打开，才有真实可用尺寸来算比例 */
+      setPreviewWindow(1);
       previewMask.classList.add("open");
       document.body.style.overflow = "hidden";
+      previewFitBase = previewFitScale();
+      /* 大图缩小到放得下，小图保持 100% 原始尺寸不放虚 */
+      previewDefaultScale = Math.min(1, previewFitBase);
+      previewScale = previewDefaultScale;
+      applyPreviewScale();
       previewImg.focus();
     };
     previewImg.onerror = function () {
@@ -2096,6 +2141,8 @@
     previewImg.style.height = "auto";
     previewImg.style.maxWidth = "none";
     previewScaleEl.textContent = Math.round(previewScale * 100) + "%";
+    /* 窗口跟随图标一起缩放：以默认窗口为 1 倍，按 960×540 的比例等比放大/缩小 */
+    setPreviewWindow(previewDefaultScale ? (previewScale / previewDefaultScale) : 1);
     var out = document.getElementById("preview-zoom-out");
     var inn = document.getElementById("preview-zoom-in");
     if (out) out.disabled = previewScale <= 0.05;
@@ -2116,7 +2163,11 @@
     applyPreviewScale();
   });
   document.getElementById("preview-fit").addEventListener("click", function () {
-    previewScale = previewFitBase || 1;
+    /* 先回到默认窗口尺寸再测量，避免窗口已被放大时算错 */
+    setPreviewWindow(1);
+    previewFitBase = previewFitScale();
+    previewDefaultScale = Math.min(1, previewFitBase);
+    previewScale = previewDefaultScale;
     applyPreviewScale();
   });
   bindMaskClose(previewMask, closePreview);
