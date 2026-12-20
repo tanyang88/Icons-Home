@@ -758,6 +758,16 @@
       </div>
     </div>
     <div class="upload-manage">
+      <h4 data-i18n="上传限制">上传限制</h4>
+      <p class="um-tip" data-i18n="单个图标文件的体积上限：1-20 MB，填 0 表示不限制（不限制时仍有 100 MB 的请求护栏）。超过上限的文件会被直接跳过，不会进入上传列表；服务端同步按此上限拦截。">单个图标文件的体积上限：1-20 MB，填 0 表示不限制（不限制时仍有 100 MB 的请求护栏）。超过上限的文件会被直接跳过，不会进入上传列表；服务端同步按此上限拦截。</p>
+      <div class="row">
+        <span class="input-wrap" style="flex:1;min-width:0;">
+        <input type="number" class="cat-input" id="upload-max" min="0" max="20" step="1" placeholder="单个图标上限（MB，默认 2，0 = 不限制）" data-i18n data-i18n-ph="单个图标上限（MB，默认 2，0 = 不限制）" style="margin-bottom:0;">
+        </span>
+        <button type="button" class="btn inline-btn" id="upload-max-save" data-i18n="保存">保存</button>
+      </div>
+    </div>
+    <div class="upload-manage">
       <h4 data-i18n="账号安全">账号安全</h4>
       <p class="um-tip" data-i18n="修改管理员用户名或密码（服务模式对所有访问者生效）。">修改管理员用户名或密码（服务模式对所有访问者生效）。</p>
       <span class="input-wrap" style="display:flex;margin-bottom:8px;">
@@ -839,7 +849,7 @@
     </div>
     <div class="upload-manage about-box">
       <h4 data-i18n="关于">关于</h4>
-      <p class="um-tip about-version"><span data-i18n="当前版本：">当前版本：</span><b>8.1.0</b></p>
+      <p class="um-tip about-version"><span data-i18n="当前版本：">当前版本：</span><b>8.2.1</b></p>
     </div>
   </div>
 
@@ -1075,6 +1085,15 @@
   try { pageLang = localStorage.getItem(LANG_KEY) || "zh"; } catch (e) {}
   var showExt = true;
   if (!SERVER_MODE) { try { showExt = localStorage.getItem(SHOW_EXT_KEY) !== "0"; } catch (e) {} }
+  /* 单个图标体积上限（MB）：服务模式读 settings.upload_max_mb，静态模式存浏览器 */
+  var UPLOAD_MAX_KEY = "icons-home-upload-max";
+  var uploadMaxMb = 2;
+  if (!SERVER_MODE) {
+    try {
+      var umv = parseInt(localStorage.getItem(UPLOAD_MAX_KEY) || "", 10);
+      if (umv >= 0 && umv <= 20) uploadMaxMb = umv;
+    } catch (e) {}
+  }
   var I18N = {
   "搜索": "Search",
   "松开鼠标，图标将加入上传列表": "Release to add the icon to the upload list",
@@ -1092,6 +1111,14 @@
   "显示": "Display",
   "图标卡片名称是否显示文件后缀名。": "Show or hide the file extension in icon card names.",
   "显示文件名后缀": "Show file extension",
+  "上传限制": "Upload limit",
+  "单个图标文件的体积上限：1-20 MB，填 0 表示不限制（不限制时仍有 100 MB 的请求护栏）。超过上限的文件会被直接跳过，不会进入上传列表；服务端同步按此上限拦截。": "Maximum size of a single icon file: 1-20 MB; 0 means unlimited (a 100 MB request guard still applies). Larger files are skipped and never added to the upload list; the server enforces the same limit.",
+  "单个图标上限（MB，默认 2，0 = 不限制）": "Max size per icon (MB, default 2, 0 = unlimited)",
+  "文件超过 ": "File exceeds ",
+  " MB 上限，已跳过：": " MB limit, skipped: ",
+  "已保存上传大小限制：": "Upload size limit saved: ",
+  "单个图标大小上限需为 0-20 的整数 MB（0 = 不限制）": "Max size per icon must be an integer between 0 and 20 MB (0 = unlimited)",
+  "已保存：上传大小不限制": "Saved: icon size is unlimited",
   "设置": "Settings",
   "打开设置": "Open settings",
   "管理员登录": "Admin login",
@@ -2716,6 +2743,12 @@
         step();
         return;
       }
+      /* 体积上限：超过设置里的单图上限直接跳过（0 = 不限制），不进入待上传列表 */
+      if (uploadMaxMb > 0 && f.size > uploadMaxMb * 1024 * 1024) {
+        showToast(_t("文件超过 ") + uploadMaxMb + _t(" MB 上限，已跳过：") + f.name);
+        step();
+        return;
+      }
       /* 同名文件：先问「是否覆盖已有文件」，确认才入列表，取消就跳过这个文件 */
       if (nameAlreadyUsed(f.name)) {
         askOverwrite(f.name).then(function (ok) {
@@ -3347,6 +3380,26 @@
     }).catch(function () { showToast(_t("无法连接服务，保存失败")); });
   });
 
+  /* ---------- 上传限制：单个图标体积上限（MB） ---------- */
+  document.getElementById("upload-max").value = uploadMaxMb;
+  document.getElementById("upload-max-save").addEventListener("click", function () {
+    var v = parseInt(document.getElementById("upload-max").value, 10);
+    if (isNaN(v) || v < 0 || v > 20) { showToast(_t("单个图标大小上限需为 0-20 的整数 MB（0 = 不限制）")); return; }
+    function done() {
+      uploadMaxMb = v;
+      try { localStorage.setItem(UPLOAD_MAX_KEY, String(v)); } catch (e) {}
+      showToast(v > 0 ? (_t("已保存上传大小限制：") + v + " MB") : _t("已保存：上传大小不限制"));
+    }
+    if (SERVER_MODE) {
+      api("api/settings", "POST", JSON.stringify({ upload_max_mb: v }), true).then(function (res) {
+        if (res && res.ok) { settings = res.settings || settings; done(); }
+        else showToast(_t("保存失败：") + ((res && res.error) || _t("未知错误")));
+      }).catch(function () { showToast(_t("无法连接服务，保存失败")); });
+    } else {
+      done();
+    }
+  });
+
   /* ---------- 页面语言：中文 / English（服务模式写服务器 settings，静态模式存浏览器） ---------- */
   var langRadios = document.querySelectorAll('input[name="lang"]');
   function applyLangUI() {
@@ -3908,6 +3961,10 @@
         if (settings.show_ext != null) showExt = !!settings.show_ext;
         if (settings.login_max_attempts != null) document.getElementById("fail-max").value = settings.login_max_attempts;
         if (settings.login_lock_minutes != null) document.getElementById("fail-lock").value = settings.login_lock_minutes;
+        if (settings.upload_max_mb != null && settings.upload_max_mb >= 0 && settings.upload_max_mb <= 20) {
+          uploadMaxMb = settings.upload_max_mb;
+          document.getElementById("upload-max").value = uploadMaxMb;
+        }
       }
       loadHidden();
       restoreActiveCat();
