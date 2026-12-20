@@ -58,6 +58,41 @@ from urllib.parse import unquote
 
 ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".bmp", ".icns"}
 MAX_BODY = 20 * 1024 * 1024  # 单次请求体上限 20MB
+MAX_FILE = 2 * 1024 * 1024   # 单个图标文件上限 2MB
+
+
+def _starts(content, sig, offset=0):
+    return content[offset:offset + len(sig)] == sig
+
+
+def sniff_ok(name, content):
+    """按文件头（魔数）校验真实格式与后缀是否一致，防止改后缀传任意文件。
+    svg 为文本格式，只做前缀判断：必须以 <svg / <?xml 开头（可带 BOM、空白、注释）"""
+    ext = os.path.splitext(name)[1].lower()
+    if not content:
+        return False
+    if ext == ".png":
+        return _starts(content, b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return _starts(content, b"\xff\xd8\xff")
+    if ext == ".gif":
+        return _starts(content, b"GIF87a") or _starts(content, b"GIF89a")
+    if ext == ".webp":
+        return _starts(content, b"RIFF") and _starts(content, b"WEBP", 8)
+    if ext == ".ico":
+        return _starts(content, b"\x00\x00\x01\x00")
+    if ext == ".bmp":
+        return _starts(content, b"BM")
+    if ext == ".icns":
+        return _starts(content, b"icns")
+    if ext == ".svg":
+        head = content[:4096]
+        if head.startswith(b"\xef\xbb\xbf"):
+            head = head[3:]
+        head = head.lstrip()[:1024].lower()
+        return head.startswith(b"<svg") or head.startswith(b"<?xml") or head.startswith(b"<!--")
+    return False
+
 
 ARGS = {"host": "0.0.0.0", "port": 8000, "dir": os.path.dirname(os.path.abspath(__file__))}
 
@@ -376,6 +411,25 @@ class Handler(SimpleHTTPRequestHandler):
         token = self.headers.get("X-Auth-Token", "")
         return bool(token and TOKENS.get(token))
 
+    # ---------- 通用响应头：静态缓存 + 图标安全头 ----------
+    def end_headers(self):
+        try:
+            low = unquote(self.path.split("?")[0]).replace("\\", "/").lower()
+        except Exception:
+            low = self.path.split("?")[0].lower()
+        if low.startswith("/icons/"):
+            # 图标文件名不变时内容可能被覆盖上传，靠页面上的 ?v= 破缓存，这里给足一年
+            self.send_header("Cache-Control", "public, max-age=31536000")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            # 直链打开上传的 SVG 时不执行脚本、不加载外部资源
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox")
+        elif low.endswith((".html", ".htm", ".js", ".css")) or low in ("", "/"):
+            self.send_header("Cache-Control", "no-cache, max-age=0, must-revalidate")
+            self.send_header("X-Content-Type-Options", "nosniff")
+        elif low.startswith("/api/") or low.endswith(".json"):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def _auth_user(self):
         return TOKENS.get(self.headers.get("X-Auth-Token", ""), "")
 
@@ -579,9 +633,14 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
         saved = []
+        rejected = []
         for fname, content in files:
             name = clean_filename(fname)
-            if not name or len(content) > MAX_BODY:
+            if not name or len(content) > MAX_FILE:
+                rejected.append((fname, "文件过大（单个图标上限 2MB）" if name else "文件名无效"))
+                continue
+            if not sniff_ok(name, content):
+                rejected.append((fname, "文件内容与扩展名不匹配，已拒绝"))
                 continue
             icons_dir = os.path.join(ARGS["dir"], "icons")
             os.makedirs(icons_dir, exist_ok=True)
@@ -590,14 +649,18 @@ class Handler(SimpleHTTPRequestHandler):
             saved.append(name)
 
         if not saved:
-            self._err("没有可保存的文件（仅支持 png / jpg / jpeg / webp / svg / gif / ico / bmp / icns）")
+            msg = "没有可保存的文件（仅支持 png / jpg / jpeg / webp / svg / gif / ico / bmp / icns）"
+            if rejected:
+                msg = rejected[0][0] + "：" + rejected[0][1]
+            self._err(msg)
             return
 
         category = (fields.get("category") or "other").strip() or "other"
         link = (fields.get("link") or "").strip()[:500]
         for name in saved:
             self.store.upsert(name, category, link)
-        self._json({"ok": True, "count": len(saved), "files": saved})
+        self._json({"ok": True, "count": len(saved), "files": saved,
+                    "rejected": [{"name": n, "reason": r} for n, r in rejected]})
 
     # ---------- 分类 / 图标 / 移动 ----------
     def _handle_add_category(self, data):

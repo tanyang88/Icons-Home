@@ -429,7 +429,9 @@
   }
   /* 图片不参与 flex 收缩（放大才真正变大），用 auto 边距居中；
      内容超出容器时 auto 边距归零，保证上下左右都能滚动到 */
-  .preview-body img { flex: none; max-width: none; display: block; margin: auto; }
+  .preview-body img { flex: none; max-width: none; display: block; margin: auto; user-select: none; -webkit-user-drag: none; }
+  .preview-body.panning { cursor: grabbing; }
+  .preview-body.panning img { cursor: grabbing; }
   .preview-tools { display: flex; align-items: center; gap: 6px; }
   .preview-zoom {
     width: 26px; height: 26px; border-radius: 7px;
@@ -451,6 +453,8 @@
     cursor: pointer; border: 1px solid var(--border);
   }
   .btn-primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
+  .btn-danger { background: #e5534b; border-color: #e5534b; color: #fff; }
+  .btn-danger:hover { background: #d1433b; border-color: #d1433b; }
   .btn-primary:hover { filter: brightness(1.08); }
   .btn-primary:disabled { opacity: .5; cursor: not-allowed; filter: none; }
   /* 重命名弹窗 */
@@ -835,7 +839,7 @@
     </div>
     <div class="upload-manage about-box">
       <h4 data-i18n="关于">关于</h4>
-      <p class="um-tip about-version"><span data-i18n="当前版本：">当前版本：</span><b>8.0.0</b></p>
+      <p class="um-tip about-version"><span data-i18n="当前版本：">当前版本：</span><b>8.1.0</b></p>
     </div>
   </div>
 
@@ -868,7 +872,7 @@
   <div class="modal-mask" id="confirm-mask">
     <div class="modal confirm-wrap" role="dialog" aria-label="覆盖已有文件">
       <div class="modal-head">
-        <h3 data-i18n="覆盖已有文件？">覆盖已有文件？</h3>
+        <h3 id="confirm-title" data-i18n="覆盖已有文件？">覆盖已有文件？</h3>
         <button type="button" class="modal-close" id="confirm-close" aria-label="关闭" data-i18n-aria="关闭">×</button>
       </div>
       <div class="modal-body">
@@ -927,7 +931,7 @@
       <div class="preview-body" id="preview-body">
         <img id="preview-img" alt="图标预览">
       </div>
-      <div class="preview-note" id="preview-note" data-i18n="滚轮或按钮可缩放；默认适应窗口，小图标保持原始尺寸">滚轮或按钮可缩放；默认适应窗口，小图标保持原始尺寸</div>
+      <div class="preview-note" id="preview-note" data-i18n="滚轮或按钮可缩放，双击切换 100% / 适应窗口；← → 切换图标（默认适应窗口，小图标保持原始尺寸）">滚轮或按钮可缩放，双击切换 100% / 适应窗口；← → 切换图标（默认适应窗口，小图标保持原始尺寸）</div>
     </div>
   </div>
 
@@ -982,6 +986,8 @@
 (function () {
   var DATA = window.ICON_DATA || { title: "Icons Home", categories: [], icons: [] };
   var state = { category: "all", keyword: "", sortBy: "name", sortOrder: "asc", manage: false, selected: {}, format: "all" };
+  /* 当前页面上实际显示的图标顺序（预览窗口 ← → 切图用） */
+  var lastRendered = [];
   var BASE_KEY = "icons-home-baseurl";
   var UPLOADS_KEY = "icons-home-uploads";
   var CATS_KEY = "icons-home-categories";
@@ -1189,7 +1195,7 @@
   "缩小": "Zoom out",
   "放大": "Zoom in",
   "适应窗口": "Fit window",
-  "滚轮或按钮可缩放；默认适应窗口，小图标保持原始尺寸": "Wheel or buttons to zoom; opens fit to window, small icons stay at original size",
+  "滚轮或按钮可缩放，双击切换 100% / 适应窗口；← → 切换图标（默认适应窗口，小图标保持原始尺寸）": "Wheel or buttons to zoom, double-click toggles 100% / fit; ← → switch icons (opens fit to window, small icons keep original size)",
   "分辨率：": "Resolution: ",
   "该图片格式当前浏览器无法预览（如 .icns），可下载后本地查看": "This format cannot be previewed in the browser (e.g. .icns); download and view it locally",
   "用户名": "Username",
@@ -1264,9 +1270,10 @@
   "删除该图标": "Delete this icon",
   "删除 ": "Delete ",
   "确定删除图标「": "Delete icon \"",
-  "」？该操作会删除服务器上对应的图片文件。": "\"? This will delete the image file on the server.",
+  "删除图标？": "Delete icon?",
+  "」？该操作会删除服务器上对应的图片文件，删除后无法恢复。": "\"? This will delete the image file on the server, and it cannot be undone.",
   "「": "\"",
-  "」是 data.js 默认图标。删除后将从页面隐藏，如需恢复请重新添加同名图标或编辑 data.js。确定删除？": "\" is a data.js default icon. It will be hidden from the page; to restore it, re-upload a file with the same name or edit data.js. Delete?",
+  "」是 data.js 默认图标，删除后将从页面隐藏。如需恢复请重新添加同名图标或编辑 data.js。": "\" is a data.js default icon; deleting hides it from the page. To restore it, re-upload a file with the same name or edit data.js.",
   "已跳过不支持的格式：": "Skipped unsupported format: ",
   "（支持 png / jpg / jpeg / webp / svg / gif / ico / bmp / icns）": " (supported: png / jpg / jpeg / webp / svg / gif / ico / bmp / icns)",
   "已上传 ": "Uploaded ",
@@ -1541,6 +1548,7 @@
           saveAuth({ token: res.token, username: res.username });
           closeLogin();
           renderAuthUI();
+          renderGrid();
           showToast("登录成功");
         } else if (res && res.code === "locked") {
           var mins = Math.ceil((res.retry_after || 60) / 60);
@@ -1557,6 +1565,7 @@
         saveAuth({ username: u, logged: true });
         closeLogin();
         renderAuthUI();
+        renderGrid();
         showToast("登录成功");
       } else {
         showToast("用户名或密码错误");
@@ -1872,6 +1881,7 @@
 
     /* 排序：按名称（中英文 localeCompare）或按添加时间，支持升序 / 降序 */
     sortIcons(matched);
+    lastRendered = matched;
 
     if (!matched.length) {
       var empty = el("div", "empty");
@@ -1943,30 +1953,42 @@
           delBtn.addEventListener("click", function (e) {
           e.stopPropagation();
           if (ic._uploaded) {
-            if (!window.confirm(_t("确定删除图标「") + displayName(ic) + _t("」？该操作会删除服务器上对应的图片文件。"))) return;
-            if (SERVER_MODE) {
-              api("api/delete", "POST", JSON.stringify({ name: ic.file }), true).then(function (res) {
-                if (res && res.ok) {
-                  showToast("已删除图标，正在刷新…");
-                  setTimeout(function () { location.reload(); }, 500);
-                } else {
-                  showToast(_t("删除失败：") + ((res && res.error) || _t("未知错误")));
-                }
-              }).catch(function () { showToast("无法连接服务，删除失败"); });
-            } else {
-              var up = loadUploads().filter(function (u) { return u.name !== ic.file; });
-              saveUploads(up);
-              showToast("已删除图标，正在刷新…");
-              setTimeout(function () { location.reload(); }, 500);
-            }
-          } else {
-            if (!window.confirm(_t("「") + displayName(ic) + _t("」是 data.js 默认图标。删除后将从页面隐藏，如需恢复请重新添加同名图标或编辑 data.js。确定删除？"))) return;
-            hiddenIcons.push(ic.file);
-            saveSettings({ deleted_categories: hiddenCats, deleted_icons: hiddenIcons, icon_moves: iconMoves }).then(function (ok) {
-              if (ok) {
+            askConfirm(function (box) {
+              box.appendChild(document.createTextNode(_t("确定删除图标「")));
+              box.appendChild(el("span", "cf-name", displayName(ic)));
+              box.appendChild(document.createTextNode(_t("」？该操作会删除服务器上对应的图片文件，删除后无法恢复。")));
+            }, { title: _t("删除图标？"), okText: _t("删除"), danger: true }).then(function (ok) {
+              if (!ok) return;
+              if (SERVER_MODE) {
+                api("api/delete", "POST", JSON.stringify({ name: ic.file }), true).then(function (res) {
+                  if (res && res.ok) {
+                    showToast("已删除图标，正在刷新…");
+                    setTimeout(function () { location.reload(); }, 500);
+                  } else {
+                    showToast(_t("删除失败：") + ((res && res.error) || _t("未知错误")));
+                  }
+                }).catch(function () { showToast("无法连接服务，删除失败"); });
+              } else {
+                var up = loadUploads().filter(function (u) { return u.name !== ic.file; });
+                saveUploads(up);
                 showToast("已删除图标，正在刷新…");
                 setTimeout(function () { location.reload(); }, 500);
               }
+            });
+          } else {
+            askConfirm(function (box) {
+              box.appendChild(document.createTextNode(_t("「")));
+              box.appendChild(el("span", "cf-name", displayName(ic)));
+              box.appendChild(document.createTextNode(_t("」是 data.js 默认图标，删除后将从页面隐藏。如需恢复请重新添加同名图标或编辑 data.js。")));
+            }, { title: _t("删除图标？"), okText: _t("删除"), danger: true }).then(function (ok) {
+              if (!ok) return;
+              hiddenIcons.push(ic.file);
+              saveSettings({ deleted_categories: hiddenCats, deleted_icons: hiddenIcons, icon_moves: iconMoves }).then(function (ok2) {
+                if (ok2) {
+                  showToast("已删除图标，正在刷新…");
+                  setTimeout(function () { location.reload(); }, 500);
+                }
+              });
             });
           }
           });
@@ -2056,6 +2078,7 @@
   var previewScale = 1;
   var previewFitBase = 1;
   var previewDefaultScale = 1;
+  var previewCurrentFile = "";
   var PREVIEW_W = 960, PREVIEW_H = 540;
   var previewWrapEl = document.querySelector("#preview-mask .preview-wrap");
   /* 默认窗口尺寸：960 × 540，屏幕上放不下时等比收缩 */
@@ -2098,6 +2121,7 @@
   function openPreview(ic) {
     var src = iconSrc(ic);
     var fname = ic.file || ic.name || "";
+    previewCurrentFile = fname;
     if (previewFile) {
       previewFile.textContent = fname;
       previewFile.title = fname;
@@ -2106,7 +2130,7 @@
     previewScale = 1;
     previewScaleEl.textContent = "100%";
     if (previewDim) previewDim.textContent = "";
-    previewNote.textContent = _t("滚轮或按钮可缩放；默认适应窗口，小图标保持原始尺寸");
+    previewNote.textContent = _t("滚轮或按钮可缩放，双击切换 100% / 适应窗口；← → 切换图标（默认适应窗口，小图标保持原始尺寸）");
     previewImg.onload = function () {
       /* 显示图标原始分辨率（自然宽 × 自然高） */
       if (previewDim) {
@@ -2171,9 +2195,55 @@
     applyPreviewScale();
   });
   bindMaskClose(previewMask, closePreview);
+  /* 键盘：Esc 关闭，← / → 在当前列表里切换上一个 / 下一个图标 */
   document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape" && previewMask.classList.contains("open")) closePreview();
+    if (!previewMask.classList.contains("open")) return;
+    if (e.key === "Escape") { closePreview(); return; }
+    if (e.key === "ArrowLeft") { e.preventDefault(); previewNav(-1); return; }
+    if (e.key === "ArrowRight") { e.preventDefault(); previewNav(1); return; }
   });
+  /* 在当前页面显示的图标顺序里切换：previewNav(-1) 上一个 / previewNav(1) 下一个，首尾循环 */
+  function previewNav(step) {
+    var list = lastRendered || [];
+    if (list.length < 2) return;
+    var idx = -1;
+    for (var i = 0; i < list.length; i++) {
+      if ((list[i].file || list[i].name) === previewCurrentFile) { idx = i; break; }
+    }
+    if (idx < 0) return;
+    openPreview(list[(idx + step + list.length) % list.length]);
+  }
+  /* 双击图标：在「100% 原始尺寸」和「适应窗口」之间切换 */
+  previewImg.addEventListener("dblclick", function () {
+    previewScale = (Math.abs(previewScale - 1) < 0.01) ? previewDefaultScale : 1;
+    applyPreviewScale();
+  });
+  /* 放大后可按住拖拽平移（内容不超出预览区时不拦截，避免干扰双击） */
+  (function () {
+    var body = document.getElementById("preview-body");
+    var pan = null;
+    function canPan() {
+      return body.scrollWidth > body.clientWidth + 1 || body.scrollHeight > body.clientHeight + 1;
+    }
+    body.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0 || !canPan()) return;
+      pan = { x: e.clientX, y: e.clientY, l: body.scrollLeft, t: body.scrollTop };
+      body.classList.add("panning");
+      try { body.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+    body.addEventListener("pointermove", function (e) {
+      if (!pan) return;
+      body.scrollLeft = pan.l - (e.clientX - pan.x);
+      body.scrollTop = pan.t - (e.clientY - pan.y);
+    });
+    function endPan() {
+      if (!pan) return;
+      pan = null;
+      body.classList.remove("panning");
+    }
+    body.addEventListener("pointerup", endPan);
+    body.addEventListener("pointercancel", endPan);
+  })();
   previewImg.addEventListener("wheel", function (e) {
     e.preventDefault();
     var factor = e.deltaY < 0 ? 1.1 : 0.9;
@@ -2552,13 +2622,37 @@
     this.value = "";
   });
 
-  /* ---------- 覆盖同名文件确认：加入上传列表前逐个询问 ---------- */
+  /* ---------- 通用确认弹窗（覆盖同名文件 / 删除图标 共用） ---------- */
   var confirmMask = document.getElementById("confirm-mask");
+  var confirmTitle = document.getElementById("confirm-title");
   var confirmMsg = document.getElementById("confirm-msg");
   var confirmOk = document.getElementById("confirm-ok");
   var confirmCancel = document.getElementById("confirm-cancel");
   var confirmCloseBtn = document.getElementById("confirm-close");
+  var confirmWrapEl = document.querySelector("#confirm-mask .confirm-wrap");
   var confirmResolve = null;
+
+  /* 弹一次确认框：build(box) 里拼内容，opts.title / opts.okText 可覆盖标题与确认按钮文案 */
+  function askConfirm(build, opts) {
+    opts = opts || {};
+    return new Promise(function (resolve) {
+      confirmResolve = resolve;
+      if (opts.title) {
+        confirmTitle.textContent = opts.title;
+        confirmTitle.removeAttribute("data-i18n");
+      } else {
+        confirmTitle.setAttribute("data-i18n", "覆盖已有文件？");
+        confirmTitle.textContent = _t("覆盖已有文件？");
+      }
+      confirmOk.textContent = opts.okText || _t("确认");
+      confirmOk.className = "btn-primary" + (opts.danger ? " btn-danger" : "");
+      if (confirmWrapEl) confirmWrapEl.setAttribute("aria-label", confirmTitle.textContent);
+      confirmMsg.textContent = "";
+      build(confirmMsg);
+      confirmMask.classList.add("open");
+      setTimeout(function () { confirmOk.focus(); }, 30);
+    });
+  }
 
   /* 是否已存在同名图标文件：名称含后缀、完全一致才算（队列里的文件也算） */
   function nameAlreadyUsed(name) {
@@ -2576,14 +2670,10 @@
   function askOverwrite(name) {
     /* 让确认框出现在上传弹窗之上（拖到图标区时上传弹窗可能还没开） */
     if (!uploadMask.classList.contains("open")) openUpload();
-    return new Promise(function (resolve) {
-      confirmResolve = resolve;
-      confirmMsg.textContent = "";
-      confirmMsg.appendChild(document.createTextNode(_t("已有同名图标文件")));
-      confirmMsg.appendChild(el("span", "cf-name", name));
-      confirmMsg.appendChild(document.createTextNode(_t("，确认后会用本次上传的文件覆盖它（分类、跳转链接按本次设置更新）。")));
-      confirmMask.classList.add("open");
-      setTimeout(function () { confirmOk.focus(); }, 30);
+    return askConfirm(function (box) {
+      box.appendChild(document.createTextNode(_t("已有同名图标文件")));
+      box.appendChild(el("span", "cf-name", name));
+      box.appendChild(document.createTextNode(_t("，确认后会用本次上传的文件覆盖它（分类、跳转链接按本次设置更新）。")));
     });
   }
   function settleConfirm(ok) {
