@@ -57,9 +57,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
 ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".bmp", ".icns"}
-MAX_BODY = 20 * 1024 * 1024        # 单次请求体上限（固定兜底，20MB）
+MAX_BODY = 20 * 1024 * 1024        # 登录/恢复等非上传接口的请求体上限（20MB）
 MAX_FILE = 2 * 1024 * 1024         # 单个图标文件上限默认值 2MB
-UNLIMITED_BODY = 100 * 1024 * 1024  # 设为「不限制」时的请求体护栏（100MB），避免一次请求吃满内存
 BODY_OVERHEAD = 2 * 1024 * 1024     # 除文件本体外，multipart 表单字段预留 2MB
 
 
@@ -617,8 +616,8 @@ class Handler(SimpleHTTPRequestHandler):
 
     # ---------- 上传 ----------
     def _upload_limits(self):
-        """读设置里的单文件上限：返回 (上限 MB，0 = 不限制, 对应请求体上限字节)
-        上限 = 0 时不再限制单文件体积，但仍保留 UNLIMITED_BODY 的请求体护栏"""
+        """读设置里的单文件上限：返回 (上限 MB, 请求体上限字节)
+        上限可配 1–100 MB，缺省或非法回退到 MAX_FILE（2MB）"""
         try:
             raw = self.settings.load().get("upload_max_mb")
         except Exception:
@@ -627,11 +626,9 @@ class Handler(SimpleHTTPRequestHandler):
             max_mb = int(raw)
         except (TypeError, ValueError):
             max_mb = MAX_FILE // (1024 * 1024)
-        if max_mb < 0 or max_mb > 20:
+        if max_mb < 1 or max_mb > 100:
             max_mb = MAX_FILE // (1024 * 1024)
-        if max_mb == 0:
-            return 0, UNLIMITED_BODY
-        return max_mb, max(max_mb * 1024 * 1024, 0) + BODY_OVERHEAD
+        return max_mb, max_mb * 1024 * 1024 + BODY_OVERHEAD
 
     def _handle_upload(self):
         try:
@@ -643,10 +640,7 @@ class Handler(SimpleHTTPRequestHandler):
             return
         max_mb, max_body = self._upload_limits()
         if length > max_body:
-            if max_mb == 0:
-                self._err("文件过大（单次请求上限 %dMB）" % (max_body // (1024 * 1024)), 413)
-            else:
-                self._err("文件过大（单个图标上限 %dMB）" % max_mb, 413)
+            self._err("文件过大（单个图标上限 %dMB）" % max_mb, 413)
             return
         body = self.rfile.read(length)
 
@@ -657,7 +651,7 @@ class Handler(SimpleHTTPRequestHandler):
 
         saved = []
         rejected = []
-        max_bytes = max_mb * 1024 * 1024  # 0 表示不限制单文件体积
+        max_bytes = max_mb * 1024 * 1024
         for fname, content in files:
             name = clean_filename(fname)
             if not name:
@@ -879,8 +873,8 @@ class Handler(SimpleHTTPRequestHandler):
             patch["login_lock_minutes"] = v
         if "upload_max_mb" in data:
             v = data.get("upload_max_mb")
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0 or v > 20:
-                self._err("单个图标大小上限需为 0-20 的整数 MB（0 = 不限制）")
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 1 or v > 100:
+                self._err("单个图标大小上限需为 1-100 的整数 MB")
                 return
             patch["upload_max_mb"] = int(v)
         if not patch:
