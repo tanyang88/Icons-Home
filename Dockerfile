@@ -1,7 +1,7 @@
 # Icons Home - 上传服务镜像
 # 纯 Python 标准库，零第三方依赖
 
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 
