@@ -510,6 +510,8 @@
     display: flex; align-items: center; gap: 8px;
     background: var(--surface); border: 1px solid var(--border);
     border-radius: 8px; padding: 6px 10px; font-size: 13px;
+    /* 拖拽排序：禁掉浏览器原生拖动与触摸滚动手势，交给 Pointer Events 处理 */
+    touch-action: none; -webkit-user-drag: none; user-select: none;
   }
   .cat-item .ci-grip {
     flex: none; color: var(--muted); cursor: grab;
@@ -518,8 +520,22 @@
   }
   .cat-item .ci-grip:hover { background: var(--accent-soft); color: var(--accent); }
   .cat-item .ci-grip svg { width: 14px; height: 14px; stroke: currentColor; }
-  .cat-item.dragging { opacity: .45; border-style: dashed; }
-  .cat-list.drag-over { outline: 1px dashed var(--accent); outline-offset: 3px; border-radius: 6px; }
+  /* 拖拽排序：原位占位框 + 独立置顶 ghost 预览 + 列表高亮 */
+  .cat-item.ci-placeholder {
+    opacity: .38; border-style: dashed; border-color: var(--accent);
+    background: var(--accent-soft); box-shadow: none;
+  }
+  .cat-list.drag-active { outline: 1px dashed var(--accent); outline-offset: 3px; border-radius: 6px; }
+  .drag-ghost {
+    position: fixed; left: 0; top: 0; z-index: 9999; margin: 0;
+    pointer-events: none; will-change: transform; box-sizing: border-box;
+    border-color: var(--accent);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, .3);
+    opacity: .96; cursor: grabbing;
+  }
+  .drag-ghost * { pointer-events: none; }
+  body.drag-sorting { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+  body.drag-sorting .cat-item .ci-grip { cursor: grabbing; }
   .cat-item .ci-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cat-item .ci-src { font-size: 11px; color: var(--muted); flex: none; }
   .cat-item .ci-del {
@@ -849,7 +865,7 @@
     </div>
     <div class="upload-manage about-box">
       <h4 data-i18n="关于">关于</h4>
-      <p class="um-tip about-version"><span data-i18n="当前版本：">当前版本：</span><b>8.2.3</b></p>
+      <p class="um-tip about-version"><span data-i18n="当前版本：">当前版本：</span><b>8.3.0</b></p>
     </div>
   </div>
 
@@ -1380,6 +1396,7 @@
   "已恢复分类": "Category restored",
   "分类顺序已保存": "Category order saved",
   "拖动排序": "Drag to reorder",
+  "拖到列表外，已取消排序": "Dropped outside the list, reorder cancelled",
   "「其他」是兜底分类，不可删除": "\"Other\" is the fallback category and cannot be deleted",
   "删除分类": "Delete category",
   "」是基础分类，其下 ": "\" is a base category; its ",
@@ -3176,7 +3193,7 @@
     box.textContent = "";
     effectiveCatList().forEach(function (c) {
       var row = el("div", "cat-item");
-      row.setAttribute("draggable", "true");
+      row.setAttribute("draggable", "false");
       row.setAttribute("data-key", c.key);
       row.setAttribute("role", "listitem");
       var grip = el("span", "ci-grip");
@@ -3242,59 +3259,247 @@
     });
     bindCatDrag(box);
   }
-  /* 分类拖拽排序：拖拽后保存新顺序并同步刷新分类栏与分类管理列表 */
-  function bindCatDrag(box) {
-    var dragKey = null;
-    box.addEventListener("dragstart", function (e) {
-      var row = e.target.closest ? e.target.closest(".cat-item") : null;
-      if (!row) return;
-      dragKey = row.getAttribute("data-key");
-      if (!dragKey) return;
-      e.dataTransfer.effectAllowed = "move";
-      try { e.dataTransfer.setData("text/plain", dragKey); } catch (err) {}
-      row.classList.add("dragging");
-      box.classList.add("drag-over");
-    });
-    box.addEventListener("dragover", function (e) {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = "move";
-    });
-    box.addEventListener("drop", function (e) {
-      e.preventDefault();
-      box.classList.remove("drag-over");
-      if (!dragKey) return;
-      var target = e.target.closest ? e.target.closest(".cat-item") : null;
-      if (!target) return;
-      var targetKey = target.getAttribute("data-key");
-      if (!targetKey || targetKey === dragKey) return;
-      var list = effectiveCatList();
-      var keys = list.map(function (c) { return c.key; });
-      var from = keys.indexOf(dragKey);
-      var to = keys.indexOf(targetKey);
-      if (from < 0 || to < 0) return;
-      /* 鼠标落在目标行下半部分则插到目标之后，否则插到目标之前 */
-      var after = false;
-      var rect = target.getBoundingClientRect();
-      if (rect.height > 0 && e.clientY > rect.top + rect.height / 2) after = true;
-      keys.splice(from, 1);
-      to = keys.indexOf(targetKey);
-      if (to < 0) to = keys.length;
-      if (after) to = to + 1;
-      keys.splice(to, 0, dragKey);
-      categoryOrder = keys.slice();
-      saveSettings({ category_order: categoryOrder }).then(function (ok) {
-        if (ok) {
-          renderCategories();
-          renderCatManage();
-          showToast("分类顺序已保存");
-        }
+  /* ===== 拖拽排序引擎（Pointer Events） =====
+     交互规范（全站统一，别处复用同理）：
+       ① 按下移动超过 4px 才起拖；ghost 预览层挂 body、独立置顶、translate3d 跟手、pointer-events:none；
+          原位置留占位框，占位框仍在流内，保证兄弟项让位时有真实布局位置
+       ② 拖动中实时命中检测：指针越过兄弟项中线 ±6px 才换位（滞回防抖），立即 insertBefore 实时让位，不等松手
+       ③ 兄弟项位移用 FLIP：先记旧 rect → 改 DOM → 反向 translate3d 起始帧 → 190ms 过渡
+       ④ 拖动只改 DOM 临时顺序，松手才 onCommit 提交；拖到列表外 / 按 Esc 回滚到拖拽前顺序并播放恢复动画
+       ⑤ Pointer Events 同时支持鼠标、触摸、手写笔；拖动时禁页面滚动、文本选中、原生拖拽
+     用法：DragSort.attach(容器, { itemClass, ignore, onCommit(order), onCancel() }) */
+  var DragSort = {
+    THRESHOLD: 4,          /* 起拖阈值 px */
+    HYSTERESIS: 6,         /* 换位滞回 px：越过中线至少 6px 才动，防边界抖动 */
+    FLIP_MS: 190,
+    FLIP_EASE: "cubic-bezier(.22,.61,.36,1)",
+
+    _rects: function (nodes) {
+      var m = new Map();
+      nodes.forEach(function (n) { m.set(n, n.getBoundingClientRect()); });
+      return m;
+    },
+    /* FLIP：把 before 里记下的旧位置作为起始帧，动画过渡到当前位置 */
+    _flip: function (nodes, before) {
+      var self = this;
+      nodes.forEach(function (n) {
+        var b = before.get(n);
+        if (!b) return;
+        var a = n.getBoundingClientRect();
+        var dx = b.left - a.left;
+        var dy = b.top - a.top;
+        if (!dx && !dy) return;
+        n.style.transition = "none";
+        n.style.transform = "translate3d(" + dx + "px," + dy + "px,0)";
+        void n.offsetWidth;   /* 强制回流，让起始帧落定 */
+        n.style.transition = "transform " + self.FLIP_MS + "ms " + self.FLIP_EASE;
+        n.style.transform = "";
       });
-    });
-    box.addEventListener("dragend", function () {
-      dragKey = null;
-      box.classList.remove("drag-over");
-      var rows = box.querySelectorAll(".cat-item.dragging");
-      for (var i = 0; i < rows.length; i++) rows[i].classList.remove("dragging");
+    },
+
+    attach: function (container, opts) {
+      if (!container || container.__dragSortBound) return;
+      container.__dragSortBound = true;
+      opts = opts || {};
+      var self = this;
+      var itemClass = opts.itemClass || "cat-item";
+      var ignoreSel = opts.ignore || "button,input,select,textarea,a";
+      var st = null;
+
+      function rows() {
+        var out = [];
+        for (var i = 0; i < container.children.length; i++) {
+          var n = container.children[i];
+          if (n.nodeType === 1 && n.classList && n.classList.contains(itemClass)) out.push(n);
+        }
+        return out;
+      }
+      function midY(n) {
+        var r = n.getBoundingClientRect();
+        return r.top + r.height / 2;
+      }
+
+      function onDown(e) {
+        if (e.button != null && e.button !== 0) return;
+        if (e.pointerType === "mouse" && e.buttons !== 1) return;
+        var t = e.target;
+        var row = t && t.closest ? t.closest("." + itemClass) : null;
+        if (!row || !container.contains(row)) return;
+        if (t.closest && t.closest(ignoreSel)) return;   /* 删除按钮等不参与拖拽 */
+        st = {
+          row: row, id: e.pointerId,
+          sx: e.clientX, sy: e.clientY,
+          dragging: false, ghost: null, offX: 0, offY: 0,
+          before: null, swallowed: false
+        };
+        window.addEventListener("pointermove", onMove, true);
+        window.addEventListener("pointerup", onUp, true);
+        window.addEventListener("pointercancel", onCancel, true);
+        window.addEventListener("keydown", onKey, true);
+      }
+
+      function begin() {
+        var row = st.row;
+        var r = row.getBoundingClientRect();
+        st.offX = st.sx - r.left;
+        st.offY = st.sy - r.top;
+        st.before = rows();                  /* 进入时的顺序快照，用于回滚 */
+        var g = row.cloneNode(true);
+        g.removeAttribute("data-key");
+        g.classList.remove("ci-placeholder");
+        g.classList.add("drag-ghost");
+        g.style.width = r.width + "px";
+        g.style.height = r.height + "px";
+        g.style.transform = "translate3d(" + r.left + "px," + r.top + "px,0)";
+        document.body.appendChild(g);
+        st.ghost = g;
+        row.classList.add("ci-placeholder");
+        document.body.classList.add("drag-sorting");
+        container.classList.add("drag-active");
+      }
+
+      /* 指针位置 → 目标插入索引（带方向相关滞回） */
+      function insertIndex(y) {
+        var sibs = rows().filter(function (n) { return n !== st.row; });
+        var k = 0;                                   /* 占位项当前在列表中的位置 */
+        var prev = st.row.previousElementSibling;
+        while (prev) {
+          if (prev.nodeType === 1 && prev.classList.contains(itemClass)) k++;
+          prev = prev.previousElementSibling;
+        }
+        function countAt(yy) {
+          var c = 0;
+          for (var i = 0; i < sibs.length; i++) {
+            if (midY(sibs[i]) < yy) c++;
+          }
+          return c;
+        }
+        var d = countAt(y);
+        if (d === k) return k;
+        /* 向下移动要求多越过 6px，向上同理，形成死区避免边界抖动 */
+        var yy = d > k ? y - self.HYSTERESIS : y + self.HYSTERESIS;
+        var d2 = countAt(yy);
+        return d2;
+      }
+
+      function reflow(y) {
+        var target = insertIndex(y);
+        var sibs = rows().filter(function (n) { return n !== st.row; });
+        if (!sibs.length) return;                          /* 只有一项，无可换位 */
+        var next = target >= sibs.length ? null : sibs[target];
+        if (next === st.row.nextElementSibling) return;   /* 位置没变，不做无谓动画 */
+        var nodes = rows();
+        var before = self._rects(nodes);
+        container.insertBefore(st.row, next);
+        self._flip(rows(), before);
+      }
+
+      function onMove(e) {
+        if (!st || e.pointerId !== st.id) return;
+        if (!st.dragging) {
+          if (Math.abs(e.clientX - st.sx) < self.THRESHOLD && Math.abs(e.clientY - st.sy) < self.THRESHOLD) return;
+          st.dragging = true;
+          begin();
+        }
+        if (e.cancelable) e.preventDefault();
+        st.ghost.style.transform = "translate3d(" + (e.clientX - st.offX) + "px," + (e.clientY - st.offY) + "px,0)";
+        reflow(e.clientY);
+      }
+
+      function insideContainer(x, y) {
+        var r = container.getBoundingClientRect();
+        return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+      }
+
+      function endGhost() {
+        var g = st.ghost, row = st.row;
+        var r = row.getBoundingClientRect();
+        row.classList.remove("ci-placeholder");
+        if (!g) return;
+        g.style.transition = "transform 180ms " + self.FLIP_EASE + ", opacity 180ms " + self.FLIP_EASE;
+        g.style.transform = "translate3d(" + r.left + "px," + r.top + "px,0)";
+        g.style.opacity = "0";
+        setTimeout(function () { if (g.parentNode) g.parentNode.removeChild(g); }, 200);
+      }
+
+      function rollback() {
+        if (!st.before || !st.before.length) return;
+        var before = self._rects(rows());
+        st.before.forEach(function (n) { container.appendChild(n); });   /* 按快照恢复顺序 */
+        self._flip(rows(), before);                                       /* 播放恢复动画 */
+      }
+
+      function cleanup() {
+        window.removeEventListener("pointermove", onMove, true);
+        window.removeEventListener("pointerup", onUp, true);
+        window.removeEventListener("pointercancel", onCancel, true);
+        window.removeEventListener("keydown", onKey, true);
+        document.body.classList.remove("drag-sorting");
+        container.classList.remove("drag-active");
+        st = null;
+      }
+
+      function swallowNextClick() {
+        var fn = function (ev) { ev.stopPropagation(); ev.preventDefault(); };
+        window.addEventListener("click", fn, true);
+        setTimeout(function () { window.removeEventListener("click", fn, true); }, 0);
+      }
+
+      function onUp(e) {
+        if (!st || (e.pointerId != null && e.pointerId !== st.id)) return;
+        if (!st.dragging) { cleanup(); return; }
+        var inside = insideContainer(e.clientX, e.clientY);
+        var order = rows();
+        endGhost();
+        if (!inside) {
+          rollback();
+          if (opts.onCancel) opts.onCancel();
+          else showToast(_t("拖到列表外，已取消排序"));
+        } else if (opts.onCommit) {
+          opts.onCommit(order);
+        }
+        swallowNextClick();
+        cleanup();
+      }
+
+      function onCancel() {
+        if (!st) return;
+        if (st.dragging) { endGhost(); rollback(); if (opts.onCancel) opts.onCancel(); }
+        cleanup();
+      }
+
+      function onKey(e) {
+        if (e.key === "Escape" && st && st.dragging) {
+          e.preventDefault();
+          endGhost();
+          rollback();
+          if (opts.onCancel) opts.onCancel();
+          cleanup();
+        }
+      }
+
+      container.addEventListener("pointerdown", onDown);
+    }
+  };
+
+  /* 分类拖拽排序：拖动中实时让位，松手后保存新顺序并刷新分类栏与分类管理列表 */
+  function bindCatDrag(box) {
+    DragSort.attach(box, {
+      itemClass: "cat-item",
+      ignore: "button,input,select,textarea,a",
+      onCommit: function (order) {
+        var keys = order.map(function (row) { return row.getAttribute("data-key"); })
+          .filter(function (k) { return !!k; });
+        if (!keys.length) return;
+        categoryOrder = keys.slice();
+        saveSettings({ category_order: categoryOrder }).then(function (ok) {
+          if (ok) {
+            renderCategories();
+            renderCatManage();
+            showToast("分类顺序已保存");
+          }
+        });
+      }
     });
   }
   document.getElementById("cat-add").addEventListener("click", function () {
