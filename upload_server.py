@@ -24,6 +24,11 @@ Icons Home 上传服务
 Docker 部署：见 docker-compose.yml（docker compose up -d）
 nginx 反代：见 README.md「用 nginx 反代上传服务」
 
+对外只读接口（供第三方客户端，如 ZStart 的图标库）：
+    GET  /api/library             合并后的最终视图（基础图标 + 上传图标 + 隐藏/移动/排序已生效），
+                                  返回 {ok, revision, title, iconBase, canEdit, categories, icons}；
+                                  带 revision，支持 If-None-Match → 304；响应带 CORS 头（*）
+
 接口：
     GET  /api/uploads             返回已上传图标记录（页面渲染时合并到图标列表）
     GET  /api/categories          返回网页端自定义分类（data/categories.json）
@@ -34,8 +39,12 @@ nginx 反代：见 README.md「用 nginx 反代上传服务」
     POST /api/change-username     修改用户名（需登录，JSON：{new_username, password}）
     POST /api/upload              接收 multipart 上传（需登录；字段：file、category、link 可选）
     POST /api/categories          新增自定义分类（需登录，JSON：{"name": "分类名"}）
+    POST /api/categories/rename   重命名分类（需登录，JSON：{"old": "旧名", "new": "新名"}）：
+                                  一次原子搬移 uploads 记录、categories 记录、
+                                  settings 里的 category_order / icon_moves / deleted_categories
     POST /api/categories/delete   删除自定义分类并把其下上传图标移到 other（需登录）
-    POST /api/delete              删除网页上传的图标：删 icons/ 文件 + uploads 记录（需登录）
+    POST /api/delete              删除网页上传的图标：删 icons/ 文件 + uploads 记录
+                                  （需登录，JSON：{name} 单个，或 {names: [...]} 批量）
     POST /api/move                批量移动上传图标的分类（需登录，JSON：{names: [...], category}）
     POST /api/rename              重命名上传图标：改 icons/ 文件 + uploads 记录 + 引用同步，可一并修改跳转链接；old 与 new 相同时视为「只改跳转链接」，不动图片文件（需登录，JSON：{old, new, link?}）
     POST /api/settings            更新站点设置（需登录；title? / deleted_categories? / deleted_icons? / icon_moves? / favicon? / lang? / show_ext? / login_max_attempts? / login_lock_minutes?）
@@ -50,6 +59,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 import zipfile
 from email import policy
@@ -60,6 +70,10 @@ ALLOWED_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".ico", ".bmp"
 MAX_BODY = 20 * 1024 * 1024        # 登录/恢复等非上传接口的请求体上限（20MB）
 MAX_FILE = 2 * 1024 * 1024         # 单个图标文件上限默认值 2MB
 BODY_OVERHEAD = 2 * 1024 * 1024     # 除文件本体外，multipart 表单字段预留 2MB
+
+# 所有 JSON 数据文件都是「读出来改完再整体写回」，ThreadingHTTPServer 下必须串行化，
+# 否则并发上传会互相覆盖记录、共用同一个 .tmp 路径还会直接抛异常断连接（客户端表现为「无法连接服务」）。
+STORE_LOCK = threading.RLock()
 
 
 def _starts(content, sig, offset=0):
@@ -96,6 +110,79 @@ def sniff_ok(name, content):
 
 
 ARGS = {"host": "0.0.0.0", "port": 8000, "dir": os.path.dirname(os.path.abspath(__file__))}
+
+
+def strip_js_comments(s):
+    """去掉 JS 源码里的 /* */ 与 // 注释（字符串内的 // 不动，例如 "https://…"）
+
+    data.js 的配置对象里每个属性前都夹着块注释，直接 json.loads 必然失败，
+    所以先按「字符串内外」状态机把注释剥掉再解析。"""
+    out = []
+    i, n = 0, len(s)
+    quote = None
+    esc = False
+    while i < n:
+        ch = s[i]
+        if quote:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("\"", "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and s[i + 1] == "*":
+            j = s.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if ch == "/" and i + 1 < n and s[i + 1] == "/":
+            j = s.find("\n", i + 2)
+            i = n if j < 0 else j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def load_icon_data(base_dir):
+    """读 data.js 里的 ICON_DATA 配置（基础分类与基础图标）
+
+    文件是 `var ICON_DATA = { ... };` 的 JS，属性之间夹着大量注释；
+    这里截取第一层花括号到最后一个花括号，剥掉注释后按 JSON 解析。
+    解析失败一律当空配置，不能因为用户手改坏 data.js 就让接口 500。
+    """
+    try:
+        with open(os.path.join(base_dir, "data.js"), "r", encoding="utf-8") as f:
+            text = f.read()
+        i = text.find("ICON_DATA")
+        start = text.find("{", i if i >= 0 else 0)
+        end = text.rfind("}")
+        if start < 0 or end <= start:
+            return {}
+        data = json.loads(strip_js_comments(text[start:end + 1]))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def single_cat(rec):
+    """分类规范化：data.js / uploads.json 里 category 可能是字符串或数组（取第一个），空则 other"""
+    cat = rec.get("category") if isinstance(rec, dict) else None
+    if isinstance(cat, list):
+        out = next((str(x).strip() for x in cat if str(x).strip()), "")
+    elif isinstance(cat, str):
+        out = cat.strip()
+    else:
+        out = ""
+    return out or "other"
+
 
 # 写接口（需登录）：token -> username（内存，重启失效）
 TOKENS = {}
@@ -149,10 +236,7 @@ class AuthStore:
             self.set_password("admin", "password")
 
     def _write(self, obj):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        _atomic_write_json(self.path, obj)
 
     def load(self):
         try:
@@ -172,9 +256,10 @@ class AuthStore:
 
     def set_password(self, username, password):
         salt = secrets.token_hex(8)
-        obj = self.load()
-        obj[username] = {"salt": salt, "hash": hash_password(password, salt)}
-        self._write(obj)
+        with STORE_LOCK:
+            obj = self.load()
+            obj[username] = {"salt": salt, "hash": hash_password(password, salt)}
+            self._write(obj)
 
     def rename(self, old_username, new_username, password):
         """修改用户名：校验原密码后把账户迁移到新用户名（保留加盐哈希，旧键删除）"""
@@ -196,6 +281,26 @@ class AuthStore:
         return True, ""
 
 
+def _atomic_write_json(path, payload):
+    """JSON 数据文件的原子写：全局串行 + 每线程独立临时文件
+
+    每个 store 都是「读出来改完再整体写回」，HTTP 服务是多线程的，
+    并发上传时若共用同一个 .tmp，后到的 os.replace 会抛 FileNotFoundError，
+    客户端看到的却是连接被断开（前端表现为「无法连接服务」）。"""
+    tmp = "%s.%d.%d.tmp" % (path, os.getpid(), threading.get_ident())
+    with STORE_LOCK:
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+
 class UploadsStore:
     """data/uploads.json 的读写封装（原子写入，同名覆盖）"""
 
@@ -206,10 +311,7 @@ class UploadsStore:
             self._write([])
 
     def _write(self, records):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"uploads": records}, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        _atomic_write_json(self.path, {"uploads": records})
 
     def load(self):
         try:
@@ -230,12 +332,13 @@ class UploadsStore:
         覆盖同名记录时若本次 link 为空，则保留原记录的跳转链接（不静默清空）"""
         cat = self._norm_cat(category)
         link = (link or "").strip()
-        old = next((r for r in self.load() if r.get("name") == name), None)
-        if not link and old and (old.get("link") or "").strip():
-            link = old.get("link").strip()
-        records = [r for r in self.load() if r.get("name") != name]
-        records.append({"name": name, "category": cat, "link": link, "added_at": time.time()})
-        self._write(records)
+        with STORE_LOCK:
+            old = next((r for r in self.load() if r.get("name") == name), None)
+            if not link and old and (old.get("link") or "").strip():
+                link = old.get("link").strip()
+            records = [r for r in self.load() if r.get("name") != name]
+            records.append({"name": name, "category": cat, "link": link, "added_at": time.time()})
+            self._write(records)
         return records
 
     @staticmethod
@@ -251,61 +354,66 @@ class UploadsStore:
 
     def remove(self, name):
         """删除指定文件名的记录，返回最新列表"""
-        records = [r for r in self.load() if r.get("name") != name]
-        self._write(records)
+        with STORE_LOCK:
+            records = [r for r in self.load() if r.get("name") != name]
+            self._write(records)
         return records
 
     def move_category(self, old_name, new_name):
         """把某分类下的记录改到另一分类，返回最新列表"""
-        records = [dict(r) for r in self.load()]
-        changed = False
-        for r in records:
-            if self._norm_cat(r.get("category")) == old_name:
-                r["category"] = new_name
-                changed = True
-        if changed:
-            self._write(records)
+        with STORE_LOCK:
+            records = [dict(r) for r in self.load()]
+            changed = False
+            for r in records:
+                if self._norm_cat(r.get("category")) == old_name:
+                    r["category"] = new_name
+                    changed = True
+            if changed:
+                self._write(records)
         return records
 
     def move_many(self, names, category):
         """批量把指定文件名的记录移到目标分类，返回最新列表"""
         cat = self._norm_cat(category)
-        records = [dict(r) for r in self.load()]
-        changed = False
-        for r in records:
-            if r.get("name") in names and self._norm_cat(r.get("category")) != cat:
-                r["category"] = cat
-                changed = True
-        if changed:
-            self._write(records)
+        with STORE_LOCK:
+            records = [dict(r) for r in self.load()]
+            changed = False
+            for r in records:
+                if r.get("name") in names and self._norm_cat(r.get("category")) != cat:
+                    r["category"] = cat
+                    changed = True
+            if changed:
+                self._write(records)
         return records
 
     def set_link(self, name, link):
         """仅更新某条记录的跳转链接（不改文件名）；记录不存在返回 None"""
-        records = [dict(r) for r in self.load()]
-        hit = False
-        for r in records:
-            if r.get("name") == name:
-                r["link"] = link
-                hit = True
-        if not hit:
-            return None
-        self._write(records)
+        with STORE_LOCK:
+            records = [dict(r) for r in self.load()]
+            hit = False
+            for r in records:
+                if r.get("name") == name:
+                    r["link"] = link
+                    hit = True
+            if not hit:
+                return None
+            self._write(records)
         return records
 
     def rename(self, old, new, link=None):
         """重命名记录的文件名（old→new），可选同步更新跳转链接 link；old 不存在或 new 已占用返回 None"""
-        records = [dict(r) for r in self.load()]
-        if not any(r.get("name") == old for r in records):
-            return None
-        if any(r.get("name") == new for r in records):
-            return None
-        for r in records:
-            if r.get("name") == old:
-                r["name"] = new
-                if link is not None:
-                    r["link"] = link
-        self._write(records)
+        with STORE_LOCK:
+            records = [dict(r) for r in self.load()]
+            if not any(r.get("name") == old for r in records):
+                return None
+            if any(r.get("name") == new for r in records):
+                return None
+            for r in records:
+                if r.get("name") == old:
+                    r["name"] = new
+                    if link is not None:
+                        r["link"] = link
+            self._write(records)
         return records
 
 
@@ -319,10 +427,7 @@ class CategoriesStore:
             self._write([])
 
     def _write(self, records):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"categories": records}, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        _atomic_write_json(self.path, {"categories": records})
 
     def load(self):
         try:
@@ -337,16 +442,23 @@ class CategoriesStore:
     def has(self, name):
         return any(c.get("name") == name for c in self.load())
 
+    def save(self, records):
+        """整体覆盖写（分类改名等需要一次性改多条的场景）"""
+        self._write(records)
+        return records
+
     def add(self, name):
-        records = self.load()
-        if not any(c.get("name") == name for c in records):
-            records.append({"name": name})
-            self._write(records)
+        with STORE_LOCK:
+            records = self.load()
+            if not any(c.get("name") == name for c in records):
+                records.append({"name": name})
+                self._write(records)
         return records
 
     def remove(self, name):
-        records = [c for c in self.load() if c.get("name") != name]
-        self._write(records)
+        with STORE_LOCK:
+            records = [c for c in self.load() if c.get("name") != name]
+            self._write(records)
         return records
 
 
@@ -360,10 +472,7 @@ class SettingsStore:
             self._write({})
 
     def _write(self, obj):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.path)
+        _atomic_write_json(self.path, obj)
 
     def load(self):
         try:
@@ -376,9 +485,10 @@ class SettingsStore:
         return {}
 
     def update(self, patch):
-        obj = self.load()
-        obj.update(patch)
-        self._write(obj)
+        with STORE_LOCK:
+            obj = self.load()
+            obj.update(patch)
+            self._write(obj)
         return obj
 
 
@@ -412,12 +522,15 @@ class Handler(SimpleHTTPRequestHandler):
         token = self.headers.get("X-Auth-Token", "")
         return bool(token and TOKENS.get(token))
 
-    # ---------- 通用响应头：静态缓存 + 图标安全头 ----------
+    # ---------- 通用响应头：CORS + 静态缓存 + 图标安全头 ----------
     def end_headers(self):
         try:
             low = unquote(self.path.split("?")[0]).replace("\\", "/").lower()
         except Exception:
             low = self.path.split("?")[0].lower()
+        # 跨域：只放给 API 与图标文件，供 ZStart 等第三方客户端读；/data/ 绝不暴露
+        if low.startswith("/api/") or low.startswith("/icons/"):
+            self.send_header("Access-Control-Allow-Origin", "*")
         if low.startswith("/icons/"):
             # 图标文件名不变时内容可能被覆盖上传，靠页面上的 ?v= 破缓存，这里给足一年
             self.send_header("Cache-Control", "public, max-age=31536000")
@@ -427,6 +540,10 @@ class Handler(SimpleHTTPRequestHandler):
         elif low.endswith((".html", ".htm", ".js", ".css")) or low in ("", "/"):
             self.send_header("Cache-Control", "no-cache, max-age=0, must-revalidate")
             self.send_header("X-Content-Type-Options", "nosniff")
+        elif low.startswith("/api/library"):
+            # 带 ETag 的只读视图：允许缓存但每次校验（no-store 会让 304 失效）
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
         elif low.startswith("/api/") or low.endswith(".json"):
             self.send_header("Cache-Control", "no-store")
         super().end_headers()
@@ -434,9 +551,181 @@ class Handler(SimpleHTTPRequestHandler):
     def _auth_user(self):
         return TOKENS.get(self.headers.get("X-Auth-Token", ""), "")
 
+    # ---------- 对外只读聚合视图（GET /api/library） ----------
+    def _library_revision(self):
+        """数据指纹：data.js + data/{uploads,categories,settings}.json + icons/（名+大小）
+        任何一项变动都会换 revision，客户端据此判断要不要重拉。"""
+        h = hashlib.sha1()
+        candidates = [os.path.join(ARGS["dir"], "data.js")]
+        for n in ("uploads.json", "categories.json", "settings.json"):
+            candidates.append(os.path.join(ARGS["dir"], "data", n))
+        for p in candidates:
+            try:
+                st = os.stat(p)
+                h.update(("%s|%d|%d;" % (os.path.basename(p), st.st_mtime_ns, st.st_size)).encode("utf-8"))
+            except OSError:
+                h.update((os.path.basename(p) + "|-;").encode("utf-8"))
+        icons_dir = os.path.join(ARGS["dir"], "icons")
+        try:
+            for name in sorted(os.listdir(icons_dir)):
+                fp = os.path.join(icons_dir, name)
+                try:
+                    if os.path.isfile(fp):
+                        h.update(("%s:%d;" % (name, os.path.getsize(fp))).encode("utf-8"))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return h.hexdigest()[:12]
+
+    def _library_payload(self):
+        """把网页端 index.html 的 allIcons() + effectiveCatList() 搬到服务端：
+        基础图标（data.js）+ 上传图标（uploads.json），叠加 deleted_icons / deleted_categories /
+        icon_moves / 同名覆盖 / category_order，输出客户端可直接渲染的最终视图。"""
+        st = self.settings.load()
+        hidden_cats = [str(x) for x in (st.get("deleted_categories") or []) if str(x).strip()]
+        hidden_icons = set(str(x) for x in (st.get("deleted_icons") or []) if str(x).strip())
+        moves = st.get("icon_moves") if isinstance(st.get("icon_moves"), dict) else {}
+        order = [str(x) for x in (st.get("category_order") or []) if str(x).strip()]
+        data = load_icon_data(ARGS["dir"])
+
+        def resolve_cat(cat, moves_key):
+            cat = moves.get(moves_key) or cat
+            if cat in hidden_cats:
+                cat = "other"
+            return cat
+
+        def fmt_of(file):
+            ext = os.path.splitext(file)[1].lower().lstrip(".")
+            return "jpg" if ext == "jpeg" else ext
+
+        uploaded = [u for u in self.store.load() if str(u.get("name") or "").strip()]
+        up_names = set(str(u.get("name")) for u in uploaded)
+        icons = []
+        base_icons = data.get("icons") if isinstance(data.get("icons"), list) else []
+        for idx, ic in enumerate(base_icons):
+            if not isinstance(ic, dict):
+                continue
+            file = str(ic.get("file") or "").strip()
+            if not file or file in hidden_icons or file in up_names:
+                continue  # 隐藏的不返回；被同名上传覆盖的只保留上传那条
+            icons.append({
+                "file": file,
+                "name": str(ic.get("name") or os.path.splitext(file)[0]),
+                "category": resolve_cat(single_cat(ic), file),
+                "link": str(ic.get("link") or ""),
+                "added_at": ic.get("added_at") if isinstance(ic.get("added_at"), (int, float)) else idx,
+                "uploaded": False,
+                "format": fmt_of(file),
+            })
+        for u in uploaded:
+            name = str(u.get("name"))
+            if name in hidden_icons:
+                continue
+            added = u.get("added_at")
+            icons.append({
+                "file": name,
+                "name": os.path.splitext(name)[0],
+                "category": resolve_cat(single_cat(u), name),
+                "link": str(u.get("link") or ""),
+                "added_at": added if isinstance(added, (int, float)) else 0,
+                "uploaded": True,
+                "format": fmt_of(name),
+            })
+
+        cats = []
+        seen = set()
+
+        def add_cat(key, name, source):
+            if not key or key in seen:
+                return
+            seen.add(key)
+            cats.append({"key": key, "name": name or key, "source": source, "count": 0})
+
+        base_cats = data.get("categories") if isinstance(data.get("categories"), list) else []
+        for c in base_cats:
+            if not isinstance(c, dict):
+                continue
+            key = str(c.get("id") or c.get("name") or "").strip()
+            if key and key not in hidden_cats:
+                add_cat(key, str(c.get("name") or key), "基础")
+        for c in self.categories.load():
+            name = str(c.get("name") or "").strip()
+            if name and name not in hidden_cats:
+                add_cat(name, name, "自定义")  # 自定义分类以名字为唯一标识（与网页端一致）
+        for ic in icons:
+            add_cat(ic["category"], ic["category"], "上传图标")
+
+        if order:
+            by_key = {c["key"]: c for c in cats}
+            ordered, done = [], set()
+            for k in order:
+                if k in by_key and k not in done:
+                    ordered.append(by_key[k])
+                    done.add(k)
+            for c in cats:
+                if c["key"] not in done:
+                    ordered.append(c)
+                    done.add(c["key"])
+            cats = ordered
+
+        counts = {}
+        for ic in icons:
+            counts[ic["category"]] = counts.get(ic["category"], 0) + 1
+        for c in cats:
+            c["count"] = counts.get(c["key"], 0)
+
+        max_mb = st.get("upload_max_mb")
+        try:
+            max_mb = int(max_mb)
+        except (TypeError, ValueError):
+            max_mb = 2
+        if max_mb < 1 or max_mb > 100:
+            max_mb = 2
+
+        return {
+            "ok": True,
+            "revision": self._library_revision(),
+            "title": str(st.get("title") or data.get("title") or "Icons Home"),
+            "iconBase": "/icons/",
+            "canEdit": bool(self._check_auth()),
+            # 客户端上传前就能按同一个上限做体积预检，不必再单独读 /api/settings
+            "uploadMaxMb": max_mb,
+            "categories": cats,
+            "icons": icons,
+        }
+
+    # ---------- 跨域预检 ----------
+    def do_OPTIONS(self):
+        """CORS 预检：写接口带自定义头 X-Auth-Token，浏览器会先发 OPTIONS。
+        Access-Control-Allow-Origin 由 end_headers() 统一补，这里不重复发（重复会变成多值被拒）。"""
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "X-Auth-Token, Content-Type")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     # ---------- GET ----------
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/api/library":
+            payload = self._library_payload()
+            etag = '"%s"' % payload["revision"]
+            if (self.headers.get("If-None-Match") or "").strip() == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", etag)
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == "/api/uploads":
             self._json({"ok": True, "uploads": self.store.load()})
             return
@@ -510,7 +799,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             self._handle_restore()
             return
-        if path in ("/api/categories", "/api/categories/delete", "/api/delete", "/api/move", "/api/rename", "/api/settings"):
+        if path in ("/api/categories", "/api/categories/delete", "/api/categories/rename", "/api/delete", "/api/move", "/api/rename", "/api/settings"):
             if not self._check_auth():
                 self._err("未登录或登录已过期，请重新登录", 401, "auth")
                 return
@@ -519,6 +808,8 @@ class Handler(SimpleHTTPRequestHandler):
                 return
             if path == "/api/categories":
                 self._handle_add_category(data)
+            elif path == "/api/categories/rename":
+                self._handle_rename_category(data)
             elif path == "/api/categories/delete":
                 self._handle_delete_category(data)
             elif path == "/api/delete":
@@ -709,20 +1000,111 @@ class Handler(SimpleHTTPRequestHandler):
         self.categories.remove(name)
         self._json({"ok": True, "categories": self.categories.load(), "uploads": self.store.load()})
 
+    def _handle_rename_category(self, data):
+        """重命名分类（一次原子流程，避免客户端拼「新建+批量移动+删除」半途失败）
+
+        搬移范围：uploads.json 的 category、categories.json 的记录名、
+        settings.json 里的 category_order / icon_moves 值 / deleted_categories。
+        限制：「其他」是兜底分类，data.js 里的基础分类属于源码配置，两者都不允许改名。
+        """
+        old = (data.get("old") or "").strip()
+        new = (data.get("new") or "").strip()
+        if not old or not new:
+            self._err("分类名称不能为空")
+            return
+        if len(new) > 50:
+            self._err("分类名称最长 50 个字符")
+            return
+        if old == "other" or new == "other":
+            self._err("「其他」是兜底分类，不能改名")
+            return
+        if old == new:
+            self._err("新分类名与当前相同")
+            return
+        data_js = load_icon_data(ARGS["dir"])
+        base_keys = set()
+        for c in (data_js.get("categories") or []):
+            if isinstance(c, dict):
+                base_keys.add(str(c.get("id") or "").strip())
+                base_keys.add(str(c.get("name") or "").strip())
+        if old in base_keys:
+            self._err("基础分类请在 data.js 中管理")
+            return
+        # 目标名不能与任何现存分类撞（自定义 / 基础 / 上传图标里出现的分类）
+        existing = set()
+        for c in self.categories.load():
+            existing.add(str(c.get("name") or "").strip())
+        existing |= base_keys
+        for u in self.store.load():
+            existing.add(single_cat(u))
+        existing.discard("")
+        existing.discard(old)
+        if new in existing:
+            self._err("分类已存在：" + new)
+            return
+
+        records = self.store.move_category(old, new)
+        cats = self.categories.load()
+        hit = False
+        for c in cats:
+            if str(c.get("name") or "").strip() == old:
+                c["name"] = new
+                hit = True
+        if not hit:
+            # 旧名只存在于上传图标的 category 里（没建过自定义分类记录），补一条新记录
+            cats.append({"name": new})
+        self.categories.save(cats)
+        try:
+            st = self.settings.load()
+            changed = False
+            if isinstance(st.get("category_order"), list):
+                st["category_order"] = [new if x == old else x for x in st["category_order"]]
+                changed = True
+            if isinstance(st.get("icon_moves"), dict):
+                for k, v in list(st["icon_moves"].items()):
+                    if v == old:
+                        st["icon_moves"][k] = new
+                        changed = True
+            if isinstance(st.get("deleted_categories"), list):
+                st["deleted_categories"] = [new if x == old else x for x in st["deleted_categories"]]
+                changed = True
+            if changed:
+                self.settings.update(st)
+        except Exception:
+            pass
+        self._json({"ok": True, "categories": self.categories.load(), "uploads": records})
+
     def _handle_delete_icon(self, data):
-        name = clean_filename(data.get("name") or "")
-        if not name:
-            self._err("文件名无效")
+        """删除上传图标：支持 {name} 单个，也支持 {names: [...]} 批量（返回逐条结果）"""
+        raw_names = data.get("names")
+        batch = isinstance(raw_names, list)
+        names = raw_names if batch else [data.get("name")]
+        deleted, failed = [], []
+        for x in names:
+            name = clean_filename(str(x or ""))
+            if not name:
+                failed.append({"name": str(x or ""), "error": "文件名无效"})
+                continue
+            records = self.store.load()
+            if not any(r.get("name") == name for r in records):
+                failed.append({"name": name, "error": "该图标不是网页上传的图标（基础图标请在 data.js 中管理）"})
+                continue
+            fpath = os.path.join(ARGS["dir"], "icons", name)
+            try:
+                if os.path.isfile(fpath):
+                    os.remove(fpath)
+                self.store.remove(name)
+                deleted.append(name)
+            except Exception as e:
+                failed.append({"name": name, "error": str(e)})
+        if not batch:
+            if deleted:
+                self._json({"ok": True})
+            else:
+                self._err(failed[0]["error"] if failed else "删除失败")
             return
-        records = self.store.load()
-        if not any(r.get("name") == name for r in records):
-            self._err("该图标不是网页上传的图标（基础图标请在 data.js 中管理）")
-            return
-        fpath = os.path.join(ARGS["dir"], "icons", name)
-        if os.path.isfile(fpath):
-            os.remove(fpath)
-        self.store.remove(name)
-        self._json({"ok": True})
+        self._json({"ok": bool(deleted), "deleted": deleted, "failed": failed})
+
 
     def _handle_move(self, data):
         names = []

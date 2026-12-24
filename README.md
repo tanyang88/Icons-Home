@@ -2,7 +2,7 @@
 
 个人图标收藏网页：浏览 / 上传图标、点击复制图标链接、一键打开跳转链接。
 
-**当前版本：8.3.0**（本版改动见文末「版本更新说明」）
+**当前版本：8.5.1**（本版改动见文末「版本更新说明」）
 
 支持**四种用法**：
 
@@ -303,7 +303,7 @@ server {
 
 ## 关于（版本号）
 
-页面右上角「设置」面板**最底部**有「关于」项，显示「当前版本：8.3.0」。
+页面右上角「设置」面板**最底部**有「关于」项，显示「当前版本：8.5.1」。
 
 每个版本的改动内容统一记录在本文件末尾的「版本更新说明」章节：发版时在章节顶部追加一节新的版本说明，并同步更新「关于」里的版本号。
 
@@ -429,6 +429,72 @@ server {
 
 * 备份 zip 里的 `data.js` 基础图标不随包导出，随代码仓库版本走；如需改基础图标，编辑 `data.js` 后重新部署即可。
 
+## 对外开放 API（供第三方客户端）
+
+服务模式（方式二 / 三 / 四）下，除页面自用外还对外开放一组接口，供 ZStart 这类第三方客户端直接读写图标库。**这些字段名是对外契约，改名视为破坏性变更。**
+
+### 跨域（CORS）
+
+`/api/*` 与 `/icons/*` 的响应统一带这几个头，浏览器里的第三方页面 / 桌面端 WebView 才能跨源访问：
+
+| 响应头 | 值 | 说明 |
+| --- | --- | --- |
+| `Access-Control-Allow-Origin` | `*` | 只读接口本就公开；写接口用自定义头 `X-Auth-Token` 而非 Cookie，`*` 可用 |
+| `Access-Control-Allow-Methods` | `GET, POST, OPTIONS` | 仅预检响应 |
+| `Access-Control-Allow-Headers` | `X-Auth-Token, Content-Type` | 仅预检响应 |
+| `Access-Control-Max-Age` | `600` | 仅预检响应 |
+
+`OPTIONS` 预检统一回 `204` 空体。`/data/` 目录仍然 `403` 且**不带**任何 CORS 头（含加盐哈希的账户文件不对外）。
+
+### `GET /api/library`（推荐入口）
+
+一次返回**合并好的最终视图**：基础图标（`data.js`）+ 上传图标，叠加 `deleted_icons` / `deleted_categories` / `icon_moves` / 同名覆盖 / `category_order`，与网页端显示内容一致，客户端不必再复刻合并逻辑。
+
+```json
+{
+  "ok": true,
+  "revision": "b3f1c9a07e42",
+  "title": "Icons Home",
+  "iconBase": "/icons/",
+  "canEdit": false,
+  "uploadMaxMb": 2,
+  "categories": [{ "key": "software", "name": "软件", "source": "基础", "count": 12 }],
+  "icons": [
+    { "file": "vscode.svg", "name": "vscode", "category": "software",
+      "link": "https://code.visualstudio.com", "added_at": 1734580000.0,
+      "uploaded": true, "format": "svg" }
+  ]
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `revision` | 数据指纹（`data.js` + 三份 json + `icons/` 文件名与大小）。任何一项变动都会变 |
+| `iconBase` | 图标文件前缀，完整地址 = 服务地址 + `iconBase` + `encodeURIComponent(file)` |
+| `canEdit` | 本次请求带的 `X-Auth-Token` 是否有效；`false` 表示只读 |
+| `uploadMaxMb` | 服务端允许的单文件上限（MB，1–100）。上传前用它预检，超限会进 `rejected` |
+| `categories[].key` | 分类标识（写入 `category` / `category_order` 时用它）；`source` 为「基础 / 自定义 / 上传图标」 |
+| `icons[].uploaded` | `false` = `data.js` 里的基础图标，**服务端不允许改名 / 删除 / 移动**（只能改 `data.js`） |
+| `icons[].format` | 归一后的扩展名（`jpeg` → `jpg`），供客户端做格式筛选 |
+
+**缓存**：响应带 `ETag: "<revision>"` 与 `Cache-Control: no-cache`；请求带 `If-None-Match` 且一致时返回 `304` 空体，客户端可放心每页刷新只做一次校验。
+
+### 写接口
+
+与网页端完全一致（都需 `X-Auth-Token`，`POST /api/login` 取 token，服务重启后 token 失效）：
+
+| 接口 | 用途 |
+| --- | --- |
+| `POST /api/login` `{username, password}` | 登录 → `{ok, token}` |
+| `POST /api/upload`（multipart：`files`、`category`、`link`） | 上传图标，返回 `{count, files, rejected}` |
+| `POST /api/delete` `{name}` 或 `{names: [...]}` | 删除上传图标（批量返回 `{deleted, failed}`） |
+| `POST /api/rename` `{old, new, link?}` | 重命名 / 改跳转链接（扩展名锁定；`old == new` 视为只改链接） |
+| `POST /api/move` `{names: [...], category}` | 批量移动分类 |
+| `POST /api/categories` `{name}` | 新建分类 |
+| `POST /api/categories/rename` `{old, new}` | 重命名分类：一次原子搬移记录、分类表与 `settings` 里的排序 / 移动 / 隐藏引用 |
+| `POST /api/categories/delete` `{name}` | 删除分类，其下图标移到「其他」 |
+| `POST /api/settings` `{category_order: [...]}` | 分类排序（其余站点设置字段见接口说明） |
+
 ## 部署到 GitHub Pages（可选）
 
 把仓库推到 GitHub 后，在仓库 Settings → Pages 中：
@@ -446,6 +512,57 @@ server {
 ## 版本更新说明
 
 > 约定：每完成一版迭代，就在本节**顶部**追加一条版本记录（版本号、日期、改动点），并同步更新本文件开头的「当前版本」与页面「设置 → 关于」里的版本号。最新版本在最上面。
+
+### v8.4.0（2026-12-24）
+
+**新增：对外开放只读聚合接口 `/api/library` + CORS，并补上分类重命名与批量删除**
+
+- 背景：ZStart 要把 Icons-Home 当图标库接进去（浏览、下载、上传、改分类、整理）。原来服务端只有「前端自己用」的散接口，而且**没有任何 CORS 头**——桌面端 WebView 里的 `fetch` 会被浏览器直接拦下（`<img>` 却能显示，表现为「图标能看、点不动」）；另外分类只能新建 / 删除，不能改名
+- 跨域：`end_headers()` 对 `/api/*` 与 `/icons/*` 统一补 `Access-Control-Allow-Origin: *`，新增 `do_OPTIONS` 回 `204`（允许 `X-Auth-Token`、`Content-Type`，`Max-Age: 600`）；`/data/` 保持 `403` 且不带 CORS
+- `GET /api/library`：把网页端 `allIcons()` + `effectiveCatList()` 的合并逻辑搬到服务端，一次返回最终视图（基础图标 + 上传图标，叠加隐藏、移动记录、同名覆盖、分类顺序、分类计数）；带 `revision` 指纹与 `ETag`，支持 `If-None-Match` → `304`；`canEdit` 反映请求头 token 是否有效
+- `POST /api/categories/rename {old, new}`：一次原子搬移 `uploads.json` 分类、`categories.json` 记录、`settings.json` 里的 `category_order` / `icon_moves` 值 / `deleted_categories`；「其他」与 `data.js` 基础分类拒绝改名，目标重名先拦
+- `POST /api/delete` 支持 `{names: [...]}` 批量，返回 `{deleted, failed}`；旧的 `{name}` 单条语义不变
+- `CategoriesStore` 补 `save()`（分类改名需要一次改多条记录）
+- 修复：`load_icon_data()` 原来直接把 `data.js` 里 `ICON_DATA` 的花括号段丢给 `json.loads`，而该段内部每个属性前都夹着 `/* ... */` 注释，必然解析失败并静默回落成空配置 —— 导致 `/api/library` 在**全新部署（还没有 `data/` 记录）**时返回 0 个分类。新增 `strip_js_comments()` 状态机按「字符串内外」剥注释（`"https://…"` 里的 `//`、转义引号都不误伤），只影响 `data.js` 的读取，不改前端
+- 自测：`tests_v84_api.py`（30 项）覆盖 CORS / 预检 / 登录 / 未登录拒写 / 中文文件名上传 / 分类改名搬移 / 排序 / 批量删除 / 304 / revision 变化 / `/data/` 仍 403；`tests_v84_merge.py`（12 项）覆盖同名覆盖、`deleted_icons` 隐藏、`icon_moves` 改分类、基础图标 `name` 覆盖、分类顺序与 `source` 标注；`tests_v84_datajs.py`（8 项）用真实 `data.js` 验证注释剥离与 6 个基础分类解析 —— 三个脚本共 50 项全部通过
+- 验收：部署包解包起服务，`GET /` = 200、`GET /api/library` = 200（`ACAO: *`、`ETag` 有效、`categories` 6 项 `software/website/dev/media/game/other`）、`OPTIONS` = 204
+
+**文档**
+
+- README 新增「对外开放 API（供第三方客户端）」章节：CORS 头表、`/api/library` 字段表、缓存语义、写接口一览
+- 明确这些字段名为对外契约，改名视为破坏性变更
+
+**版本号**
+
+- 版本号更新为 8.4.0，设置 → 关于 与本文件同步
+
+### v8.5.1（2026-12-24）
+
+**确认交互统一：全站最后 6 处浏览器原生 `confirm()` 全部换成自建确认框**
+
+- 问题：分类删除、批量移动、批量删除、清空本地上传、恢复备份、静态模式重置密码仍用 `window.confirm()`，与早已自建确认框的「删除图标」并存两套交互；原生框样式不受主题控制、移动端位置飘移，且在内嵌浏览器 / 自动化环境里会被拦截或永久阻塞
+- 改动：6 处统一改为 `askConfirm(build, {title, okText, danger})` —— 标题用具体动作（「删除分类？」「移动图标？」「清空本地上传？」「恢复备份？」「重置密码？」「删除图标？」），危险操作按钮走 `btn-danger`（红色）；正文里被操作对象用 `cf-name` 高亮，原来「…确定删除？」这类重复追问随标题上移而去掉
+- 异步化：原先 `if (!confirm(...)) return;` 的同步写法改为 `askConfirm(...).then(ok => { if (!ok) return; ... })`，批量移动 / 批量删除的整段执行逻辑整体移入 `then`；恢复备份拆成 `doRestore()`（校验 + 确认）与 `doRestoreNow()`（真正执行），确认框取消时不再触发任何网络请求
+- 分层：确认框 `z-index: 60` 高于设置面板（30）、上传弹窗（50）、登录弹窗（50），在设置面板内点分类删除不会被遮挡
+- 验收：`window.confirm` 全文件 **0 处**；自建确认框实测 —— 自定义分类删除（标题「删除分类？」、正文「确定删除分类「临时分类A」？」、按钮「删除」+ `btn-danger`）、基础分类删除（正文「「游戏」是基础分类。data.js 中的配置保留…」）、取消分支（框关闭且分类保留）、批量删除（「确定删除选中的 1 个图标？…」确认后图标清空、`/api/uploads` 返回空、`icons/` 无残留）、恢复备份（「恢复会覆盖当前全部图标与数据（服务模式：icons/ 与 data/ 目录）。」取消后无请求）；以上操作**均无整页刷新**（页面标记变量存活）
+- 版本号更新为 8.5.1，设置 → 关于 与本文件同步
+
+### v8.5.0（2026-12-24）
+
+**并发上传 + 进度条、写操作局部刷新、触屏常显操作按钮，并修掉服务端并发写覆盖**
+
+- 修复（并发写覆盖）：一次选 6 个文件上传时，2 个失败、前端报「无法连接服务」、服务端只留 4 条记录 —— 根因是各 `Store` 的「读 → 改 → 写」没有互斥，且临时文件固定为同一个 `.tmp`，后到的 `os.replace` 抛 `FileNotFoundError` 直接把 HTTP 连接断掉。新增模块级 `STORE_LOCK`（`RLock`）包住 `upsert/remove/move_category/move_many/set_link/rename/add/remove/update/set_password`，新增 `_atomic_write_json()` 用 `%s.%d.%d.tmp`（pid + 线程 id）唯一临时文件写后 `os.replace`，`finally` 清理残留
+- 新增（上传并发与进度）：`UPLOAD_CONCURRENCY = 3` 条泳道上并发上传，弹窗里新增进度条（`已完成 x / y` + 百分比 + 填充条），每行按 `is-busy / is-done / is-fail` 三档显示状态；失败项**保留在队列里**并把按钮恢复成「开始上传（N）」可重试；全部成功才清空队列并自动关窗
+- 优化（去整页刷新）：15 处 `location.reload()` 换成 `softRefresh()` —— 新增 `fetchServerState()` 一次性拉 `/api/uploads`、`/api/categories`、`/api/settings`，再重绘分类栏 / 图标网格 / 上传管理 / 分类管理，并用 `scrollTo` 还原原滚动位置；覆盖删除图标、隐藏基础图标、重命名、批量移动、批量删除、清空本地上传、分类增删、恢复隐藏分类等写操作。只保留 4 处必须整页重载：语言切换（2 处）、备份恢复（2 处）
+- 新增（触屏适配）：按 `hover: none` / `pointer: coarse` / `maxTouchPoints` / `ontouchstart` 判定后给 `<html>` 加 `touch-ui`；该状态下卡片上的复制 / 链接 / 预览 / 删除按钮**常显**（30×30、`opacity: .92`），卡片改为 `padding: 26px 14px 22px` 给按钮留位，`:active` 顶替 `:hover` 反馈，输入框字号抬到 16px 防 iOS 聚焦放大（带 `html.` 前缀压过 `.modal input` 的 13px）
+- 新增：`/api/library` 返回值补 `uploadMaxMb`（取自 `upload_max_mb`，越界/异常回落 2，范围 1–100），第三方客户端上传前可直接用它预检大小，不必另读 `/api/settings`
+- 自测：新增 `tests_v85_concurrency.py`（12 项）—— 10 路并发上传后记录齐全、文件齐全、无残留 `.tmp`、`/api/library` 计数正确、并发建 5 分类、并发删 5 条，全部 PASS；`tests_v84_api.py` 30/30、`tests_v84_merge.py` 12/12、`tests_v84_datajs.py` 8/8 均未被破坏
+- 验收：6 文件并发上传全部成功，进度条 50ms 时已显示「已完成 5 / 6 83%」后自动隐藏，上传完成后**没有整页刷新**（页面标记变量存活）、卡片即时变为 6 个、页脚同步「共 6 个图标」；删除图标 6→5 即时生效；新增分类后分类栏与分类管理列表立即出现；触屏态实测按钮 `opacity 0.92` / `30px`、卡片 `padding-top 26px`、`#rename-input` 16px，桌面态仍 0 / 14px / 13px
+
+**已知未改**
+
+- 分类管理里的「删除分类」仍走浏览器原生 `confirm()`（图标删除早已是自定义确认框），两套确认交互不一致；原生框在触屏与自动化下都不友好，留待后续统一（**已于 v8.5.1 统一**）
+- 版本号更新为 8.5.0，设置 → 关于 与本文件同步
 
 ### v8.3.0（2026-12-23）
 

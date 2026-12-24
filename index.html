@@ -251,6 +251,45 @@
   .card-rename[disabled]:hover { border-color: var(--border); }
   .card-rename[disabled] svg { stroke: var(--muted); opacity: .5; }
 
+  /* ===== 触屏适配：没有 hover 的设备上，卡片操作按钮必须常显才点得到 =====
+     判定写在脚本里（html.touch-ui）：media query 只看「主指针」，触摸屏笔记本的
+     主指针仍是鼠标，(pointer: coarse) 不会命中，所以要同时认 maxTouchPoints。 */
+  .touch-ui .card { padding-top: 26px; padding-bottom: 22px; }
+  .touch-ui .card:hover { transform: none; }
+  /* 顶部/底部按钮改为常显，卡片上下留出按钮位置，避免压住图标 */
+  .touch-ui .card-copy, .touch-ui .card-del, .touch-ui .card-preview, .touch-ui .card-rename {
+    opacity: .92; width: 30px; height: 30px; border-radius: 9px;
+  }
+  .touch-ui .card-copy svg, .touch-ui .card-preview svg, .touch-ui .card-rename svg { width: 15px; height: 15px; }
+  .touch-ui .card-del svg { width: 14px; height: 14px; }
+  /* 点按反馈：触摸没有 hover，用 :active 顶替 */
+  .touch-ui .card:active { border-color: var(--accent); background: var(--surface-2); }
+  /* iOS 里输入框字号小于 16px 时，聚焦会强制放大整个页面。
+     这里带 html 前缀：`.modal input[type=text]` 是 (0,2,1)，同特异性下靠后来者赢，加类型选择器才压得住。 */
+  html.touch-ui input[type="text"], html.touch-ui input[type="password"], html.touch-ui input[type="number"],
+  html.touch-ui select, html.touch-ui textarea { font-size: 16px; }
+  .touch-ui .file-item .fi-name { font-size: 14px; }
+
+  /* ===== 上传进度：并发上传时显示总体进度与逐项状态 ===== */
+  .upload-progress { margin-top: 12px; }
+  .upload-progress .up-row {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+    font-size: 12px; color: var(--muted); margin-bottom: 6px;
+  }
+  .upload-progress .up-bar {
+    height: 6px; border-radius: 999px; background: var(--border); overflow: hidden;
+  }
+  .upload-progress .up-bar > i {
+    display: block; height: 100%; width: 0; border-radius: 999px;
+    background: var(--accent); transition: width .18s ease;
+  }
+  .file-item .fi-state { font-size: 11px; margin-top: 2px; }
+  .file-item .fi-state.ok { color: var(--accent); }
+  .file-item .fi-state.err { color: #ff7b72; }
+  .file-item.is-busy { opacity: .78; }
+  .file-item.is-done { opacity: .58; }
+  .file-item.is-fail { opacity: .58; }
+
   .empty {
     grid-column: 1 / -1; text-align: center; padding: 70px 0; color: var(--muted);
   }
@@ -865,7 +904,7 @@
     </div>
     <div class="upload-manage about-box">
       <h4 data-i18n="关于">关于</h4>
-      <p class="um-tip about-version"><span data-i18n="当前版本：">当前版本：</span><b>8.3.0</b></p>
+      <p class="um-tip about-version"><span data-i18n="当前版本：">当前版本：</span><b>8.5.1</b></p>
     </div>
   </div>
 
@@ -883,6 +922,13 @@
         </div>
         <input type="file" id="file-input" accept="image/png,image/jpeg,image/webp,image/svg+xml,image/gif,image/x-icon,image/vnd.microsoft.icon,image/bmp,image/icns,image/jpg" multiple hidden>
         <div class="file-list" id="file-list"></div>
+        <div class="upload-progress" id="upload-progress" hidden>
+          <div class="up-row">
+            <span id="upload-progress-text"></span>
+            <span id="upload-progress-pct"></span>
+          </div>
+          <div class="up-bar"><i id="upload-progress-fill"></i></div>
+        </div>
       </div>
       <div class="modal-foot">
         <button type="button" class="btn-plain" id="upload-cancel" data-i18n="取消">取消</button>
@@ -1010,6 +1056,19 @@
  * 数据在 data.js 中维护：改分类、加图标都在那里操作。
  * ============================================================ */
 (function () {
+  /* 触摸设备识别：卡片四角的操作按钮平时靠 hover 显形，触摸屏没有 hover 就永远点不到。
+     这里给 <html> 打 touch-ui，由 CSS 把按钮改成常显（样式见上方 .touch-ui 规则）。
+     只看 media query 不够：触摸屏笔记本的主指针还是鼠标，(pointer: coarse) 不命中。 */
+  try {
+    var noHover = false;
+    if (window.matchMedia) {
+      noHover = window.matchMedia("(hover: none)").matches || window.matchMedia("(pointer: coarse)").matches;
+    }
+    if (noHover || navigator.maxTouchPoints > 0 || "ontouchstart" in window) {
+      document.documentElement.classList.add("touch-ui");
+    }
+  } catch (e) {}
+
   var DATA = window.ICON_DATA || { title: "Icons Home", categories: [], icons: [] };
   var state = { category: "all", keyword: "", sortBy: "name", sortOrder: "asc", manage: false, selected: {}, format: "all" };
   /* 当前页面上实际显示的图标顺序（预览窗口 ← → 切图用） */
@@ -1047,6 +1106,13 @@
   var fileList = document.getElementById("file-list");
   var uploadSubmit = document.getElementById("upload-submit");
   var uploadQueue = [];
+  /* 并发上传：同时挂 3 个请求，既比串行快很多，又不会把小型服务端打满 */
+  var UPLOAD_CONCURRENCY = 3;
+  var uploadProgress = document.getElementById("upload-progress");
+  var uploadProgressText = document.getElementById("upload-progress-text");
+  var uploadProgressPct = document.getElementById("upload-progress-pct");
+  var uploadProgressFill = document.getElementById("upload-progress-fill");
+  var uploadBusy = false;
 
   /* 点击遮罩关闭弹窗：要求「按下」和「抬起」都发生在遮罩本身。
      这样在弹窗内用鼠标拖选文字、指针滑出弹窗外时不会误关弹窗。 */
@@ -1272,7 +1338,7 @@
   "用户名或密码错误": "Wrong username or password",
   "保存失败：": "Save failed: ",
   "未知错误": "Unknown error",
-  "已删除图标，正在刷新…": "Icon deleted, refreshing…",
+  "已删除图标": "Icon deleted",
   "删除失败：": "Delete failed: ",
   "无法连接服务，删除失败": "Cannot reach the server, delete failed",
   "本地上传的图标尚未部署：请在设置中下载图片并放入项目 icons/ 目录": "This locally-uploaded icon is not deployed yet: download it in Settings and put it into the project icons/ directory",
@@ -1287,7 +1353,7 @@
   "新文件名与当前相同": "The new name is the same as the current one",
   "已存在同名图标「": "An icon with the same name already exists: \"",
   "」，请换一个名称": "\" — please choose another name",
-  "已重命名，正在刷新…": "Renamed, refreshing…",
+  "已重命名": "Renamed",
   "重命名失败：": "Rename failed: ",
   "无法连接服务，重命名失败": "Cannot reach the server, rename failed",
   "data.js 基础图标不支持网页重命名，请编辑 data.js 后手动重命名 icons/ 下文件": "Base icons from data.js cannot be renamed in the web page; edit data.js and rename the file under icons/ manually",
@@ -1319,7 +1385,12 @@
   "已跳过不支持的格式：": "Skipped unsupported format: ",
   "（支持 png / jpg / jpeg / webp / svg / gif / ico / bmp / icns）": " (supported: png / jpg / jpeg / webp / svg / gif / ico / bmp / icns)",
   "已上传 ": "Uploaded ",
-  " 个图标，正在刷新…": " icons, refreshing…",
+  " 个图标": " icons",
+  "已上传": "Uploaded",
+  "失败：": "Failed: ",
+  "无法连接服务": "Cannot reach the server",
+  "已完成 ": "Completed: ",
+  " 个失败，失败项已保留可重试": " failed; the failed items are kept so you can retry",
   "上传失败：": "Upload failed: ",
   "无法连接上传服务，请确认已启动 upload_server.py（或 Docker）": "Cannot reach the upload service; make sure upload_server.py (or Docker) is running",
   "保存失败：图片可能过大（单张建议 1MB 内），请压缩后重试": "Save failed: the image may be too large (keep each under ~1 MB), compress and retry",
@@ -1333,7 +1404,7 @@
   "没有本地上传数据": "No local upload data",
   "确定清空 ": "Clear ",
   " 个本地上传的图标？": " locally uploaded icons?",
-  "已清空，正在刷新…": "Cleared, refreshing…",
+  "已清空本地上传记录": "Local upload records cleared",
   "没有可导出的图片": "No images to export",
   "没有可移动的图标": "No icons to move",
   "请先选择要移动的图标": "Select icons to move first",
@@ -1350,7 +1421,7 @@
   "已恢复默认（自动匹配当前部署环境）": "Reset to default (auto-match current deployment)",
   "请输入分类名称": "Enter a category name",
   "已恢复分类「": "Category \"",
-  "」，正在刷新…": "\" restored, refreshing…",
+  "」": "\"",
   "分类已存在：": "Category already exists: ",
   "已添加分类「": "Category \"",
   "添加失败：": "Add failed: ",
@@ -1405,7 +1476,7 @@
   "该分类下有 ": "This category has ",
   " 个图标，删除后这些图标会移到「其他」。确定删除分类「": " icons; deleting it moves them to \"Other\". Delete category \"",
   "确定删除分类「": "Delete category \"",
-  "已删除分类，正在刷新…": "Category deleted, refreshing…",
+  "已删除分类": "Category deleted",
   "编辑 data.js": "Edit data.js",
   "基础": "Base",
   "自定义": "Custom",
@@ -1623,11 +1694,14 @@
     if (SERVER_MODE) {
       showToast("服务模式请在服务器上编辑 data/auth.json 重置密码（或删除该文件后重启服务恢复 admin / password）");
     } else {
-      if (window.confirm("静态模式密码保存在本浏览器，确定重置为默认密码「password」吗？")) {
+      askConfirm(function (box) {
+        box.appendChild(document.createTextNode("静态模式密码保存在本浏览器，重置后变为默认密码「password」。"));
+      }, { title: "重置密码？", okText: "重置", danger: true }).then(function (ok) {
+        if (!ok) return;
         try { localStorage.setItem(PASSWD_KEY, "password"); } catch (e) {}
         loginPassword.value = "password";
         showToast("已重置为默认密码「password」");
-      }
+      });
     }
   });
 
@@ -2005,8 +2079,8 @@
               if (SERVER_MODE) {
                 api("api/delete", "POST", JSON.stringify({ name: ic.file }), true).then(function (res) {
                   if (res && res.ok) {
-                    showToast("已删除图标，正在刷新…");
-                    setTimeout(function () { location.reload(); }, 500);
+                    showToast(_t("已删除图标"));
+                    softRefresh({ clearSelect: true });
                   } else {
                     showToast(_t("删除失败：") + ((res && res.error) || _t("未知错误")));
                   }
@@ -2014,8 +2088,8 @@
               } else {
                 var up = loadUploads().filter(function (u) { return u.name !== ic.file; });
                 saveUploads(up);
-                showToast("已删除图标，正在刷新…");
-                setTimeout(function () { location.reload(); }, 500);
+                showToast(_t("已删除图标"));
+                softRefresh({ clearSelect: true });
               }
             });
           } else {
@@ -2028,8 +2102,8 @@
               hiddenIcons.push(ic.file);
               saveSettings({ deleted_categories: hiddenCats, deleted_icons: hiddenIcons, icon_moves: iconMoves }).then(function (ok2) {
                 if (ok2) {
-                  showToast("已删除图标，正在刷新…");
-                  setTimeout(function () { location.reload(); }, 500);
+                  showToast(_t("已删除图标"));
+                  softRefresh({ clearSelect: true });
                 }
               });
             });
@@ -2378,8 +2452,9 @@
     if (SERVER_MODE) {
       api("api/rename", "POST", JSON.stringify({ old: ic.file, new: newName, link: linkVal }), true).then(function (res) {
         if (res && res.ok) {
-          showToast("已重命名，正在刷新…");
-          setTimeout(function () { location.reload(); }, 500);
+          closeRename();
+          showToast(_t("已重命名"));
+          softRefresh();
         } else {
           showToast(_t("重命名失败：") + ((res && res.error) || _t("未知错误")));
         }
@@ -2396,8 +2471,9 @@
       iconMoves = newMoves;
       saveSettings({ deleted_categories: hiddenCats, deleted_icons: hiddenIcons, icon_moves: iconMoves }).then(function (ok) {
         if (ok) {
-          showToast("已重命名，正在刷新…");
-          setTimeout(function () { location.reload(); }, 500);
+          closeRename();
+          showToast(_t("已重命名"));
+          softRefresh();
         }
       });
     }
@@ -2494,16 +2570,21 @@
     if (!files.length) { showToast("请先选择要移动的图标"); return; }
     if (!cat) { showToast("请选择目标分类"); return; }
     var catName = manageMoveCat.options[manageMoveCat.selectedIndex].textContent;
-    if (!window.confirm(_t("将选中的 ") + files.length + _t(" 个图标移动到分类「") + catName + _t("」？"))) return;
-    var icons = allIcons();
-    var uploadNames = [];
-    var baseMoves = {};
-    icons.forEach(function (ic) {
-      if (files.indexOf(ic.file) !== -1) {
-        if (ic._uploaded) uploadNames.push(ic.file);
-        else baseMoves[ic.file] = cat;
-      }
-    });
+    askConfirm(function (box) {
+      box.appendChild(document.createTextNode(_t("将选中的 ") + files.length + _t(" 个图标移动到分类「")));
+      box.appendChild(el("span", "cf-name", catName));
+      box.appendChild(document.createTextNode(_t("」？")));
+    }, { title: _t("移动图标？"), okText: _t("移动") }).then(function (ok) {
+      if (!ok) return;
+      var icons = allIcons();
+      var uploadNames = [];
+      var baseMoves = {};
+      icons.forEach(function (ic) {
+        if (files.indexOf(ic.file) !== -1) {
+          if (ic._uploaded) uploadNames.push(ic.file);
+          else baseMoves[ic.file] = cat;
+        }
+      });
     var jobs = [];
     if (SERVER_MODE) {
       if (uploadNames.length) {
@@ -2526,24 +2607,28 @@
       if (!ok) throw new Error("settings");
     }));
     Promise.all(jobs).then(function () {
-      showToast(_t("已移动 ") + files.length + _t(" 个图标，正在刷新…"));
-      setTimeout(function () { location.reload(); }, 600);
+      showToast(_t("已移动 ") + files.length + _t(" 个图标"));
+      softRefresh({ clearSelect: true });
     }).catch(function () {});
+    });
   }
   /* 批量删除：上传图标真删（服务模式删服务器文件+记录），data.js 基础图标隐藏 */
   function deleteSelected() {
     var files = Object.keys(state.selected);
     if (!files.length) return;
-    if (!window.confirm(_t("确定删除选中的 ") + files.length + _t(" 个图标？上传图标将同时删除服务器上的图片文件。"))) return;
-    var icons = allIcons();
-    var uploadNames = [];
-    var baseFiles = [];
-    icons.forEach(function (ic) {
-      if (files.indexOf(ic.file) !== -1) {
-        if (ic._uploaded) uploadNames.push(ic.file);
-        else if (baseFiles.indexOf(ic.file) === -1) baseFiles.push(ic.file);
-      }
-    });
+    askConfirm(function (box) {
+      box.appendChild(document.createTextNode(_t("确定删除选中的 ") + files.length + _t(" 个图标？上传图标将同时删除服务器上的图片文件。")));
+    }, { title: _t("删除图标？"), okText: _t("删除"), danger: true }).then(function (ok) {
+      if (!ok) return;
+      var icons = allIcons();
+      var uploadNames = [];
+      var baseFiles = [];
+      icons.forEach(function (ic) {
+        if (files.indexOf(ic.file) !== -1) {
+          if (ic._uploaded) uploadNames.push(ic.file);
+          else if (baseFiles.indexOf(ic.file) === -1) baseFiles.push(ic.file);
+        }
+      });
     var jobs = [];
     if (SERVER_MODE) {
       uploadNames.forEach(function (f) {
@@ -2562,9 +2647,10 @@
       if (!ok) throw new Error("settings");
     }));
     Promise.all(jobs).then(function () {
-      showToast(_t("已删除 ") + files.length + _t(" 个图标，正在刷新…"));
-      setTimeout(function () { location.reload(); }, 600);
+      showToast(_t("已删除 ") + files.length + _t(" 个图标"));
+      softRefresh({ clearSelect: true });
     }).catch(function () {});
+    });
   }
   manageBtn.addEventListener("click", toggleManage);
   manageMoveBtn.addEventListener("click", moveSelected);
@@ -2857,6 +2943,8 @@
     fileList.textContent = "";
     uploadQueue.forEach(function (item, idx) {
       var row = el("div", "file-item");
+      if (item.state === "ok") row.classList.add("is-done");
+      else if (item.state === "err") row.classList.add("is-fail");
 
       var img = document.createElement("img");
       img.src = URL.createObjectURL(item.file);
@@ -2866,6 +2954,13 @@
       info.appendChild(el("div", "fi-name", item.name));
       info.appendChild(el("div", "fi-size", (item.size / 1024).toFixed(1) + " KB"));
       if (item.overwrite) info.appendChild(el("div", "fi-ovr", _t("将覆盖同名文件")));
+      /* 上传状态（并发上传时逐项回显）：文字节点引用存在 item 上，便于上传中就地点亮 */
+      var stateBox = el("div", "fi-state", item.stateMsg || "");
+      if (item.state === "ok") stateBox.className = "fi-state ok";
+      else if (item.state === "err") stateBox.className = "fi-state err";
+      if (item.stateMsg) info.appendChild(stateBox);
+      item.row = row;
+      item.stateBox = stateBox;
 
       var sel = document.createElement("select");
       sel.setAttribute("aria-label", _t("选择分类：") + item.name);
@@ -2964,24 +3059,46 @@
     }
   });
 
-  /* 服务模式：POST 到后端，图片直接写入服务器 icons/，记录写入 data/uploads.json */
+  /* 上传进度条：done/total 驱动文字与填充条 */
+  function updateUploadProgress(done, total) {
+    var pct = total ? Math.min(100, Math.round(done * 100 / total)) : 0;
+    uploadProgressText.textContent = total ? _t("已完成 ") + done + _t(" / ") + total : "";
+    uploadProgressPct.textContent = pct + "%";
+    uploadProgressFill.style.width = pct + "%";
+  }
+
+  /* 就地点亮某一行的状态：上传过程中不重绘整张列表，避免把已有状态刷掉 */
+  function markUploadItem(item, state, msg) {
+    item.state = state;
+    item.stateMsg = msg || "";
+    if (!item.row) return;
+    item.row.classList.remove("is-busy", "is-done", "is-fail");
+    item.row.classList.add(state === "ok" ? "is-done" : state === "err" ? "is-fail" : "is-busy");
+    if (item.stateBox) {
+      item.stateBox.textContent = item.stateMsg;
+      item.stateBox.className = "fi-state " + (state === "ok" ? "ok" : state === "err" ? "err" : "");
+      if (!item.stateMsg && item.stateBox.parentNode) item.stateBox.parentNode.removeChild(item.stateBox);
+      else if (!item.stateBox.parentNode && item.stateMsg) item.row.querySelector(".fi-info").appendChild(item.stateBox);
+    }
+  }
+
+  /* 服务模式：POST 到后端，图片直接写入服务器 icons/，记录写入 data/uploads.json
+     并发 3 路上传：比串行快很多，也不会把小型服务端打满；单项失败不中断整批 */
   function uploadViaServer() {
-    var total = uploadQueue.length;
-    var failed = false;
+    if (!uploadQueue.length || uploadBusy) return;
+    var batch = uploadQueue.slice();
+    var total = batch.length;
+    var cursor = 0;
+    var done = 0;
+    var failed = [];
+
+    uploadBusy = true;
     uploadSubmit.disabled = true;
     uploadSubmit.textContent = _t("上传中…");
-    function finishUploadFail() {
-      uploadSubmit.disabled = false;
-      uploadSubmit.textContent = uploadQueue.length ? _t("开始上传（") + uploadQueue.length + "）" : _t("开始上传");
-    }
-    function next(i) {
-      if (failed) return;
-      if (i >= total) {
-        showToast(_t("已上传 ") + total + _t(" 个图标，正在刷新…"));
-        setTimeout(function () { location.reload(); }, 600);
-        return;
-      }
-      var item = uploadQueue[i];
+    uploadProgress.hidden = false;
+    updateUploadProgress(0, total);
+
+    function uploadOne(item) {
       var category = item.newCatName || item.category || "other";
       try { localStorage.setItem(LAST_CAT_KEY, category); } catch (e) {}
       /* 记住上传到哪个分类：刷新后仍停留在这个分类下 */
@@ -2990,21 +3107,52 @@
       fd.append("file", item.file, item.name);
       fd.append("category", category);
       fd.append("link", item.link || "");
-      api("api/upload", "POST", fd, false).then(function (res) {
+      markUploadItem(item, "busy", _t("上传中…"));
+      return api("api/upload", "POST", fd, false).then(function (res) {
         if (res && res.ok) {
-          next(i + 1);
+          markUploadItem(item, "ok", _t("已上传"));
+          var k = uploadQueue.indexOf(item);
+          if (k !== -1) uploadQueue.splice(k, 1);
         } else {
-          failed = true;
-          showToast(_t("上传失败：") + ((res && res.error) || _t("未知错误")));
-          finishUploadFail();
+          var why = (res && res.error) || _t("未知错误");
+          markUploadItem(item, "err", _t("失败：") + why);
+          failed.push(item.name);
         }
       }).catch(function () {
-        failed = true;
-        showToast("无法连接上传服务，请确认已启动 upload_server.py（或 Docker）");
-        finishUploadFail();
+        markUploadItem(item, "err", _t("无法连接服务"));
+        failed.push(item.name);
+      }).then(function () {
+        done++;
+        updateUploadProgress(done, total);
       });
     }
-    next(0);
+
+    function loop() {
+      var item = batch[cursor++];
+      if (!item) return Promise.resolve();
+      return uploadOne(item).then(loop);
+    }
+
+    var pool = [];
+    for (var w = 0; w < Math.min(UPLOAD_CONCURRENCY, total); w++) pool.push(loop());
+    Promise.all(pool).then(function () {
+      uploadBusy = false;
+      uploadProgress.hidden = true;
+      var okCount = total - failed.length;
+      if (failed.length) {
+        /* 失败项留在待上传列表里，用户可以直接再点一次「开始上传」重试 */
+        showToast(_t("已上传 ") + okCount + _t(" 个，") + failed.length + _t(" 个失败，失败项已保留可重试"));
+        uploadSubmit.disabled = !uploadQueue.length;
+        uploadSubmit.textContent = uploadQueue.length ? _t("开始上传（") + uploadQueue.length + "）" : _t("开始上传");
+        softRefresh({ clearSelect: true });
+      } else {
+        showToast(_t("已上传 ") + okCount + _t(" 个图标"));
+        uploadQueue.length = 0;
+        renderUploadList();
+        closeUpload();
+        softRefresh({ clearSelect: true });
+      }
+    });
   }
 
   /* 静态模式（file:// 双击打开）：保存到浏览器本地存储 */
@@ -3023,8 +3171,8 @@
           closeUpload();
           return;
         }
-        showToast(_t("已上传 ") + uploadQueue.length + _t(" 个图标，正在刷新…"));
-        setTimeout(function () { location.reload(); }, 600);
+        showToast(_t("已上传 ") + uploadQueue.length + _t(" 个图标"));
+        softRefresh();
         return;
       }
       var item = uploadQueue[idx++];
@@ -3113,6 +3261,55 @@
     });
     return _t("// 图片请先放入项目 icons/ 目录，再把以下记录追加到 data.js 的 icons 数组：") + "\n" + lines.join("\n");
   }
+  /* ---------- 局部刷新：写操作后只重拉数据 + 重绘受影响区域，不再整页 reload ----------
+     整页 reload 会丢滚动位置、丢当前分类、闪一下白屏；服务端写操作本来只改了很少的数据，
+     重拉 uploads / categories / settings 三份状态再重绘就够了。 */
+  function fetchServerState() {
+    return Promise.all([
+      api("api/uploads").catch(function () { return {}; }),
+      api("api/categories").catch(function () { return {}; }),
+      api("api/settings").catch(function () { return {}; })
+    ]).then(function (rs) {
+      if (rs[0] && rs[0].ok && Array.isArray(rs[0].uploads)) serverUploads = rs[0].uploads;
+      if (rs[1] && rs[1].ok && Array.isArray(rs[1].categories)) customCategories = rs[1].categories;
+      if (rs[2] && rs[2].ok && rs[2].settings) {
+        settings = rs[2].settings;
+        if (settings.upload_max_mb != null && settings.upload_max_mb >= 1 && settings.upload_max_mb <= 100) {
+          uploadMaxMb = settings.upload_max_mb;
+        }
+      }
+      loadHidden();
+    });
+  }
+
+  /* opts.clearSelect：清空整理模式的选择；opts.delay：给 toast 一点显示时间再重绘 */
+  function softRefresh(opts) {
+    opts = opts || {};
+    /* 静态模式（file:// 双击打开）没有后端，直接整页重载最省事 */
+    if (!SERVER_MODE) {
+      setTimeout(function () { location.reload(); }, opts.delay || 0);
+      return Promise.resolve();
+    }
+    var run = function () {
+      var y = window.scrollY;
+      return fetchServerState().then(function () {
+        if (opts.clearSelect) state.selected = {};
+        renderCategories();
+        renderGrid();
+        renderUploadManage();
+        renderCatManage();
+        updateManageBar();
+        window.scrollTo(0, y);
+      }).catch(function () { /* 拉取失败就保持现状，不要把页面搞成空列表 */ });
+    };
+    if (opts.delay) {
+      return new Promise(function (resolve) {
+        setTimeout(function () { resolve(run()); }, opts.delay);
+      });
+    }
+    return run();
+  }
+
   function renderUploadManage() {
     var up = SERVER_MODE ? serverUploads : loadUploads();
     document.getElementById("upload-manage-title").textContent = _t("上传的图标（") + up.length + _t(" 个）");
@@ -3139,10 +3336,14 @@
   document.getElementById("upload-clear").addEventListener("click", function () {
     var up = loadUploads();
     if (!up.length) { showToast("没有本地上传数据"); return; }
-    if (!window.confirm(_t("确定清空 ") + up.length + _t(" 个本地上传的图标？"))) return;
-    try { localStorage.removeItem(UPLOADS_KEY); } catch (e) {}
-    showToast("已清空，正在刷新…");
-    setTimeout(function () { location.reload(); }, 500);
+    askConfirm(function (box) {
+      box.appendChild(document.createTextNode(_t("确定清空 ") + up.length + _t(" 个本地上传的图标记录？")));
+    }, { title: _t("清空本地上传？"), okText: _t("清空"), danger: true }).then(function (ok) {
+      if (!ok) return;
+      try { localStorage.removeItem(UPLOADS_KEY); } catch (e) {}
+      showToast(_t("已清空本地上传记录"));
+      softRefresh();
+    });
   });
 
   /* ============================================================
@@ -3207,49 +3408,55 @@
       del.disabled = c.key === "other";
       del.addEventListener("click", function () {
         var n = countInCategory(c.key);
-        var tip;
-        if (c.source === "基础") {
-          tip = n
-            ? _t("「") + c.name + _t("」是基础分类，其下 ") + n + _t(" 个图标将移到「其他」。data.js 中的配置保留，可在网页重新添加同名分类恢复。确定删除？")
-            : _t("「") + c.name + _t("」是基础分类。data.js 中的配置保留，可在网页重新添加同名分类恢复。确定删除？");
-        } else {
-          tip = n
-            ? _t("该分类下有 ") + n + _t(" 个图标，删除后这些图标会移到「其他」。确定删除分类「") + c.name + _t("」？")
-            : _t("确定删除分类「") + c.name + _t("」？");
-        }
-        if (!window.confirm(tip)) return;
-        if (c.source === "基础") {
-          /* 基础分类：加入隐藏列表（服务模式写服务器 settings.json） */
-          hiddenCats.push(c.key);
-          saveSettings({ deleted_categories: hiddenCats, deleted_icons: hiddenIcons, icon_moves: iconMoves }).then(function (ok) {
-            if (ok) {
-              showToast("已删除分类，正在刷新…");
-              setTimeout(function () { location.reload(); }, 500);
-            }
-          });
-        } else if (SERVER_MODE) {
-          api("api/categories/delete", "POST", JSON.stringify({ name: c.key }), true).then(function (res) {
-            if (res && res.ok) {
-              customCategories = res.categories || [];
-              showToast("已删除分类，正在刷新…");
-              setTimeout(function () { location.reload(); }, 500);
-            } else {
-              showToast(_t("删除失败：") + ((res && res.error) || _t("未知错误")));
-            }
-          }).catch(function () { showToast("无法连接服务，删除失败"); });
-        } else {
-          var cats = loadCustomCats().filter(function (x) { return x.name !== c.key; });
-          saveCustomCats(cats);
-          customCategories = cats;
-          var up = loadUploads().map(function (u) {
-            var cat = singleCat(u);
-            if (cat === c.key) u.category = "other";
-            return u;
-          });
-          saveUploads(up);
-          showToast("已删除分类，正在刷新…");
-          setTimeout(function () { location.reload(); }, 500);
-        }
+        askConfirm(function (box) {
+          if (c.source === "基础") {
+            box.appendChild(document.createTextNode(_t("「")));
+            box.appendChild(el("span", "cf-name", c.name));
+            box.appendChild(document.createTextNode(n
+              ? _t("」是基础分类，其下 ") + n + _t(" 个图标将移到「其他」。data.js 中的配置保留，可在网页重新添加同名分类恢复。")
+              : _t("」是基础分类。data.js 中的配置保留，可在网页重新添加同名分类恢复。")));
+          } else {
+            box.appendChild(document.createTextNode(n
+              ? _t("该分类下有 ") + n + _t(" 个图标，删除后这些图标会移到「其他」。确定删除分类「")
+              : _t("确定删除分类「")));
+            box.appendChild(el("span", "cf-name", c.name));
+            box.appendChild(document.createTextNode(_t("」？")));
+          }
+        }, { title: _t("删除分类？"), okText: _t("删除"), danger: true }).then(function (ok) {
+          if (!ok) return;
+          if (c.source === "基础") {
+            /* 基础分类：加入隐藏列表（服务模式写服务器 settings.json） */
+            hiddenCats.push(c.key);
+            saveSettings({ deleted_categories: hiddenCats, deleted_icons: hiddenIcons, icon_moves: iconMoves }).then(function (ok) {
+              if (ok) {
+                showToast(_t("已删除分类"));
+                softRefresh();
+              }
+            });
+          } else if (SERVER_MODE) {
+            api("api/categories/delete", "POST", JSON.stringify({ name: c.key }), true).then(function (res) {
+              if (res && res.ok) {
+                customCategories = res.categories || [];
+                showToast(_t("已删除分类"));
+                softRefresh();
+              } else {
+                showToast(_t("删除失败：") + ((res && res.error) || _t("未知错误")));
+              }
+            }).catch(function () { showToast("无法连接服务，删除失败"); });
+          } else {
+            var cats = loadCustomCats().filter(function (x) { return x.name !== c.key; });
+            saveCustomCats(cats);
+            customCategories = cats;
+            var up = loadUploads().map(function (u) {
+              var cat = singleCat(u);
+              if (cat === c.key) u.category = "other";
+              return u;
+            });
+            saveUploads(up);
+            showToast(_t("已删除分类"));
+            softRefresh();
+          }
+        });
       });
       row.appendChild(grip);
       row.appendChild(nm);
@@ -3513,8 +3720,8 @@
       hiddenCats = hiddenCats.filter(function (x) { return x !== baseHit.id; });
       saveSettings({ deleted_categories: hiddenCats, deleted_icons: hiddenIcons, icon_moves: iconMoves }).then(function (ok) {
         if (ok) {
-          showToast(_t("已恢复分类「") + name + _t("」，正在刷新…"));
-          setTimeout(function () { location.reload(); }, 500);
+          showToast(_t("已恢复分类「") + name + _t("」"));
+          softRefresh();
         }
       });
       return;
@@ -3523,8 +3730,8 @@
     if (SERVER_MODE) {
       api("api/categories", "POST", JSON.stringify({ name: name }), true).then(function (res) {
         if (res && res.ok) {
-          showToast(_t("已添加分类「") + name + _t("」，正在刷新…"));
-          setTimeout(function () { location.reload(); }, 500);
+          showToast(_t("已添加分类「") + name + _t("」"));
+          softRefresh();
         } else {
           showToast(_t("添加失败：") + ((res && res.error) || _t("未知错误")));
         }
@@ -3534,8 +3741,8 @@
       cats.push({ name: name });
       saveCustomCats(cats);
       customCategories = cats;
-      showToast(_t("已添加分类「") + name + _t("」，正在刷新…"));
-      setTimeout(function () { location.reload(); }, 500);
+      showToast(_t("已添加分类「") + name + _t("」"));
+      softRefresh();
     }
   });
   document.getElementById("cat-input").addEventListener("keydown", function (e) {
@@ -4025,13 +4232,12 @@
     if (!isAdmin()) { showToast("请先登录后使用恢复功能"); return; }
     document.getElementById("restore-file").click();
   }
-  function doRestore(file) {
+  function doRestoreNow(file) {
     if (!file) return;
     if (!/\.zip$/i.test(file.name) && file.type !== "application/zip") {
       showToast("请选择 .zip 备份文件");
       return;
     }
-    if (!window.confirm(_t("恢复会覆盖当前全部图标与数据（") + (SERVER_MODE ? _t("服务模式：icons/ 与 data/ 目录") : _t("浏览器本地数据")) + _t("）。确定继续？"))) return;
     showToast("正在恢复，请稍候…");
     if (SERVER_MODE) {
       var fd = new FormData();
@@ -4104,6 +4310,19 @@
         setTimeout(function () { location.reload(); }, 800);
       });
     }).catch(function (e) { showToast(_t("读取压缩包失败：") + e.message); });
+  }
+  /* 恢复前先弹自建确认框（原生 confirm 在触屏 / 内嵌浏览器里体验差且会被拦） */
+  function doRestore(file) {
+    if (!file) return;
+    if (!/\.zip$/i.test(file.name) && file.type !== "application/zip") {
+      showToast("请选择 .zip 备份文件");
+      return;
+    }
+    askConfirm(function (box) {
+      box.appendChild(document.createTextNode(_t("恢复会覆盖当前全部图标与数据（") + (SERVER_MODE ? _t("服务模式：icons/ 与 data/ 目录") : _t("浏览器本地数据")) + _t("）。")));
+    }, { title: _t("恢复备份？"), okText: _t("恢复"), danger: true }).then(function (ok) {
+      if (ok) doRestoreNow(file);
+    });
   }
   document.getElementById("backup-btn").addEventListener("click", doBackup);
   document.getElementById("restore-btn").addEventListener("click", pickRestoreFile);
